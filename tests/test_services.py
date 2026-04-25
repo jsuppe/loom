@@ -656,6 +656,40 @@ class TestLink:
         assert len(impls) == 1
         assert impls[0].id == result["impl_id"]
 
+    def test_content_drift_detected_after_external_edit(
+        self, store, fake_embedding, tmp_path
+    ):
+        """Phase F regression: content_hash was stored but never compared
+        until services.{check,context} were extended. Content drift should
+        now surface when a linked file is modified externally.
+        """
+        _mk_req(store, "REQ-cd", "behavior", "rule", fake_embedding)
+        f = tmp_path / "drifted.py"
+        f.write_text("x = 1\n", encoding="utf-8")
+        services.link(store, str(f), req_ids=["REQ-cd"])
+
+        # Before any edit: no drift.
+        c = services.check(store, str(f))
+        assert c["linked"] is True
+        assert c["content_drift"] is False
+        assert c["drift_detected"] is False
+        ctx = services.context(store, str(f))
+        assert ctx["content_drift"] is False
+        assert ctx["drift_detected"] is False
+
+        # External edit changes the file — drift should now surface.
+        f.write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+        c2 = services.check(store, str(f))
+        assert c2["content_drift"] is True
+        assert c2["drift_detected"] is True
+
+        ctx2 = services.context(store, str(f))
+        assert ctx2["content_drift"] is True
+        assert ctx2["drift_detected"] is True
+        assert "CONTENT DRIFT" in ctx2["summary"]
+        assert ctx2["drifted_impls"]
+
     def test_relative_path_resolves_to_absolute(
         self, store, fake_embedding, tmp_path, monkeypatch
     ):
@@ -1121,16 +1155,19 @@ class TestContext:
         assert data["summary"] == ""
 
     def test_linked_file_lists_requirements(self, store, fake_embedding, tmp_path):
-        from store import generate_impl_id
+        from store import generate_impl_id, generate_content_hash
         _mk_req(store, "REQ-a", "behavior", "must do A", fake_embedding)
         _mk_req(store, "REQ-b", "data", "data rule B", fake_embedding)
         f = tmp_path / "a.py"
         f.write_text("pass\n")
 
+        # Use the real hash so Phase F content-drift detection
+        # doesn't fire on this no-drift fixture.
+        content = "pass\n"
         impl = Implementation(
             id=generate_impl_id(str(f), "1-5"),
             file=str(f), lines="1-5",
-            content="pass\n", content_hash="h",
+            content=content, content_hash=generate_content_hash(content),
             satisfies=[{"req_id": "REQ-a"}, {"req_id": "REQ-b"}],
             timestamp="2026-01-01T00:00:00Z",
         )
@@ -1145,6 +1182,7 @@ class TestContext:
         assert all(r["lines"] == "1-5" for r in data["requirements"])
         assert "2 req(s)" in data["summary"]
         assert "DRIFT" not in data["summary"]
+        assert "SUPERSEDED" not in data["summary"]
 
     def test_drift_flagged_and_in_summary(self, store, fake_embedding, tmp_path):
         from store import generate_impl_id

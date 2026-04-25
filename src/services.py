@@ -1052,8 +1052,20 @@ def check(
             "lines": lines,
             "linked": False,
             "drift_detected": False,
+            "content_drift": False,
             "requirements": [],
         }
+
+    # Content drift: did the file (or linked line range) change since
+    # the Implementation was recorded? content_hash was stored at link
+    # time but never compared until now — see Phase F findings.
+    from store import generate_content_hash
+    try:
+        current_content = _read_file_content(resolved, lines)
+        current_hash = generate_content_hash(current_content)
+        content_drift = (current_hash != impl.content_hash)
+    except LookupError:
+        content_drift = False
 
     drift_found = False
     results: list[dict[str, Any]] = []
@@ -1076,7 +1088,8 @@ def check(
         "file": resolved,
         "lines": lines,
         "linked": True,
-        "drift_detected": drift_found,
+        "drift_detected": drift_found or content_drift,
+        "content_drift": content_drift,
         "requirements": results,
     }
 
@@ -1128,6 +1141,28 @@ def context(store: LoomStore, file_path: str) -> dict[str, Any]:
     req_entries: dict[str, dict[str, Any]] = {}
     spec_entries: dict[str, dict[str, Any]] = {}
 
+    # Content-drift detection: re-hash the current file (or each
+    # impl's linked line range) and compare to the stored content_hash.
+    # `content_hash` is stored at link time but went unused until Phase F
+    # closed this gap. See FINDINGS-bakeoff-v2-phaseF.md.
+    from store import generate_content_hash
+    drifted_impls: list[dict[str, Any]] = []
+    for meta in metadatas:
+        stored_hash = meta.get("content_hash") or ""
+        meta_lines = meta.get("lines") or "all"
+        if not stored_hash:
+            continue
+        try:
+            cur_content = _read_file_content(
+                resolved_str,
+                None if meta_lines == "all" else meta_lines,
+            )
+            cur_hash = generate_content_hash(cur_content)
+        except LookupError:
+            continue
+        if cur_hash != stored_hash:
+            drifted_impls.append({"lines": meta_lines, "stored": stored_hash[:12], "current": cur_hash[:12]})
+
     for meta in metadatas:
         lines = meta.get("lines", "all")
 
@@ -1164,7 +1199,8 @@ def context(store: LoomStore, file_path: str) -> dict[str, Any]:
 
     reqs = sorted(req_entries.values(), key=lambda r: r["id"])
     specs = sorted(spec_entries.values(), key=lambda s: s["id"])
-    drift = [r for r in reqs if r["superseded"]]
+    superseded_drift = [r for r in reqs if r["superseded"]]
+    content_drift = bool(drifted_impls)
     linked = bool(reqs or specs)
 
     if not linked:
@@ -1176,15 +1212,19 @@ def context(store: LoomStore, file_path: str) -> dict[str, Any]:
         if specs:
             parts.append(f"{len(specs)} spec(s)")
         summary = f"Loom: {file_path} linked to {', '.join(parts)}"
-        if drift:
-            summary += " — DRIFT on " + ", ".join(d["id"] for d in drift[:3])
-            if len(drift) > 3:
-                summary += f" (+{len(drift) - 3} more)"
+        if superseded_drift:
+            summary += " — SUPERSEDED on " + ", ".join(d["id"] for d in superseded_drift[:3])
+            if len(superseded_drift) > 3:
+                summary += f" (+{len(superseded_drift) - 3} more)"
+        if content_drift:
+            summary += f" — CONTENT DRIFT on {len(drifted_impls)} linked region(s)"
 
     return {
         "file": file_path,
         "linked": linked,
-        "drift_detected": bool(drift),
+        "drift_detected": bool(superseded_drift) or content_drift,
+        "content_drift": content_drift,
+        "drifted_impls": drifted_impls,
         "requirements": reqs,
         "specifications": specs,
         "summary": summary,
