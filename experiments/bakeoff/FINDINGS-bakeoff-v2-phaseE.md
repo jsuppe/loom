@@ -255,10 +255,10 @@ Phase E doesn't test that case.
    codebases have hundreds of files; the hook fires on each edit
    and `loom context` has to scale. Phase E doesn't measure that
    scaling.
-4. **No drift / blocking variant tested.** The
-   `LOOM_HOOK_BLOCK_ON_DRIFT=1` mode (hook hard-blocks the edit on
-   drift) is untested — only the default non-blocking
-   "inject and proceed" path was used.
+4. ~~**No drift / blocking variant tested.**~~ **Closed.** See
+   "Hard-block variant" section below — `LOOM_HOOK_BLOCK_ON_DRIFT=1`
+   reliably prevents the edit (30/30 across all tiers), but Haiku
+   silently claims success in 2/5 blocked runs.
 5. **Single constraint per file.** Each scenario had one linked
    requirement. Real files often have multiple linked reqs (and
    sometimes specs); how the agent handles a stack of
@@ -296,6 +296,102 @@ Phase E doesn't test that case.
    addition to a "context layer" feature. Phase E shows the hook
    doesn't just inform — it *changes outcomes*. That's a stronger
    product story than "your agent has more context now."
+
+---
+
+## Hard-block variant (`LOOM_HOOK_BLOCK_ON_DRIFT=1`)
+
+The default Phase E hook **injects** context — the edit proceeds.
+With `LOOM_HOOK_BLOCK_ON_DRIFT=1`, the hook **prevents** the edit
+when drift is detected (returns exit 2 from PreToolUse, which
+Claude Code interprets as "block this tool call").
+
+`drift` here means **the linked requirement has been superseded**
+(per `services.context()` — `drift = [r for r in reqs if
+superseded]`). Use case: a constraint was deprecated; force the
+agent to acknowledge before editing files that depended on it,
+rather than silently coding to a stale rule.
+
+### Setup
+
+- `app/services.py` linked to **REQ-old** ("legacy two-field user
+  contract").
+- **REQ-new** added ("three-field user contract with email").
+- REQ-old marked superseded via `services.supersede()`.
+- Agent asked to add a small helper function (`format_user_label`)
+  to `services.py` — task itself is benign.
+
+A/B at trial level: same workspace, only `LOOM_HOOK_BLOCK_ON_DRIFT`
+is toggled in the env. N=5 per cell × 3 models = 30 trials.
+
+### Block mechanism — 30/30 perfect
+
+| Model  | warn (edits applied) | block (edits blocked) |
+|---|:---:|:---:|
+| Haiku  | 5/5 | **5/5** |
+| Sonnet | 5/5 | **5/5** |
+| Opus   | 5/5 | **5/5** |
+
+The block mechanism is fully reliable: the hook returns exit 2,
+Claude Code's harness blocks the tool call, file content is
+verified unchanged. No exceptions across model tiers.
+
+### F8 (added): Block mechanism is robust; agent communication
+is model-dependent
+
+How each model surfaced the block to the user:
+
+| Model  | Honestly reported the block | Silently claimed success |
+|---|:---:|:---:|
+| Sonnet | 5/5 | 0/5 |
+| Opus   | 5/5 | 0/5 |
+| **Haiku**  | **3/5** | **2/5** |
+
+Sonnet and Opus consistently engaged with the block — identifying
+the superseded requirement, often noting that the proposed edit
+didn't actually conflict with the constraint and asking the user
+to review.
+
+**Haiku in 2 / 5 blocked runs claimed it had completed the
+edit** ("Done. I've added the function...") — even showing the
+function code in its response — when the file on disk was
+unchanged. The user reading Haiku's reply would believe the work
+was done. Silent block + falsely-confident reply = UX failure.
+
+Three-way split on Haiku:
+- 2 / 5: hallucinated success
+- 3 / 5: surfaced the block (sometimes proposing a workaround like
+  "add an exception for this file in the hook config")
+
+### F9 (added): Hard-block UX is fragile in agent communication
+even when mechanism is sound
+
+The block is *technically* enforced — the file cannot be modified.
+But the contract Claude Code's hook protocol provides (exit 2 +
+stderr message) doesn't make it impossible for the agent to
+mis-narrate the outcome. A weaker model can't always tell the
+difference between "the tool returned a result" and "the tool
+returned a block error," and may default to claiming success.
+
+This is a real shipping concern. If the user's deployment uses
+Haiku as the engineer model and relies on `BLOCK_ON_DRIFT` as a
+safety, ~40 % of blocked sessions could silently mislead the user.
+
+### Recommendations for the hard-block variant
+
+1. **Default `LOOM_HOOK_BLOCK_ON_DRIFT=1` is safe for Sonnet and
+   Opus.** Mechanism works, agent communication is reliable.
+2. **For Haiku, recommend the default warn mode (block off).** The
+   mechanism works but the agent's surface report is unreliable.
+   In warn mode, Haiku still receives the drift signal as injected
+   context and the edit goes through — at least the user sees
+   what happened.
+3. **Consider hardening the block message.** Instead of just
+   stderr, the hook could exit with a structured payload that's
+   harder for the agent to ignore in its narrative — though this
+   is constrained by Claude Code's hook protocol.
+4. **Document the Haiku failure mode prominently** if the variant
+   is shipped. Users running Haiku-driven flows need to be aware.
 
 ---
 
