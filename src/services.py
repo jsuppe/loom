@@ -1034,18 +1034,21 @@ def check(
     Raises:
         LookupError: file not found.
     """
+    from pathlib import Path
     from store import generate_impl_id
 
-    # Resolve early so a missing file fails fast (without a stray read).
-    if not __import__("pathlib").Path(file_path).exists():
+    # Resolve to absolute so impl_id matches whatever link() stored.
+    p = Path(file_path)
+    if not p.exists():
         raise LookupError(f"File not found: {file_path}")
+    resolved = str(p.resolve())
 
-    impl_id = generate_impl_id(file_path, lines or "all")
+    impl_id = generate_impl_id(resolved, lines or "all")
     impl = store.get_implementation(impl_id)
 
     if not impl:
         return {
-            "file": file_path,
+            "file": resolved,
             "lines": lines,
             "linked": False,
             "drift_detected": False,
@@ -1070,7 +1073,7 @@ def check(
             })
 
     return {
-        "file": file_path,
+        "file": resolved,
         "lines": lines,
         "linked": True,
         "drift_detected": drift_found,
@@ -1374,11 +1377,17 @@ def link(
         LookupError: file not found.
     """
     from datetime import datetime, timezone
+    from pathlib import Path
     from store import Implementation, generate_impl_id, generate_content_hash
     from embedding import get_embedding
 
-    content = _read_file_content(file_path, lines)
-    impl_id = generate_impl_id(file_path, lines or "all")
+    # Resolve to absolute so impl_id and stored file path are stable
+    # regardless of caller CWD. Mirrors spec_link's behavior. Without
+    # this, a relative-path link silently stops matching the absolute
+    # paths the PreToolUse hook receives from Claude Code.
+    resolved = str(Path(file_path).resolve())
+    content = _read_file_content(resolved, lines)
+    impl_id = generate_impl_id(resolved, lines or "all")
     content_hash = generate_content_hash(content)
 
     satisfies: list[dict[str, str]] = []
@@ -1428,7 +1437,7 @@ def link(
         return {
             "linked": False,
             "impl_id": None,
-            "file": file_path,
+            "file": resolved,
             "lines": lines or "all",
             "satisfies": [],
             "satisfies_specs": [],
@@ -1437,7 +1446,7 @@ def link(
 
     impl = Implementation(
         id=impl_id,
-        file=file_path,
+        file=resolved,
         lines=lines or "all",
         content=content,
         content_hash=content_hash,
@@ -1451,7 +1460,7 @@ def link(
     return {
         "linked": True,
         "impl_id": impl_id,
-        "file": file_path,
+        "file": resolved,
         "lines": lines or "all",
         "satisfies": satisfies,
         "satisfies_specs": satisfies_specs,

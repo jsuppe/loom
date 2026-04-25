@@ -656,6 +656,45 @@ class TestLink:
         assert len(impls) == 1
         assert impls[0].id == result["impl_id"]
 
+    def test_relative_path_resolves_to_absolute(
+        self, store, fake_embedding, tmp_path, monkeypatch
+    ):
+        """A relative-path link must be stored as absolute so the
+        PreToolUse hook (which always sees absolute paths from Claude
+        Code) can find it via context().
+
+        Regression for the "hook fires but skipped:no_link" bug
+        documented in FINDINGS-bakeoff-v2-phaseE.md F3.
+        """
+        from pathlib import Path
+        _mk_req(store, "REQ-rel", "behavior", "rel", fake_embedding)
+        # Create an "app/services.py" under tmp_path and link it
+        # relatively from tmp_path as CWD.
+        sub = tmp_path / "app"
+        sub.mkdir()
+        f = sub / "services.py"
+        f.write_text("x = 1\n")
+        monkeypatch.chdir(tmp_path)
+
+        result = services.link(store, "app/services.py", req_ids=["REQ-rel"])
+        assert result["linked"] is True
+        # Stored file should be absolute (resolved).
+        assert Path(result["file"]).is_absolute()
+        assert Path(result["file"]) == f.resolve()
+
+        # context() called with the *absolute* path must find the link
+        # — this is what the hook does.
+        ctx = services.context(store, str(f.resolve()))
+        assert ctx["linked"] is True
+        assert any(r["id"] == "REQ-rel" for r in ctx["requirements"])
+
+        # And vice versa: context() with the *relative* path resolves
+        # and finds the same link (consistent regardless of how the
+        # caller spells the path).
+        ctx2 = services.context(store, "app/services.py")
+        assert ctx2["linked"] is True
+        assert any(r["id"] == "REQ-rel" for r in ctx2["requirements"])
+
 
 class TestDetectRequirements:
     def test_missing_file_raises(self, store):

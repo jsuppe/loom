@@ -112,27 +112,32 @@ it's pennies. On larger edits where the base cost is $1–$10, the
 overhead percentage drops further — the system-reminder injection
 adds a fixed token count, not a multiplier.
 
-### F3: A real Loom bug surfaced and was worked around
+### F3 (FIXED): Path-resolution bug in `link()` / `check()`
 
-`services.context()` looks up Implementations by **exact string
-match** on the `file` field. If the link was created with a
-*relative* path (`app/services.py`) and the hook calls `loom
-context` with the *absolute* path Claude Code provides
-(`C:\Users\...\app\services.py`), the lookup misses and the hook
-silently reports `skipped: no_link`. The source code at
-`src/services.py:1110-1115` documents this as an "accepted
-trade-off" but in practice it means a user who runs `loom link`
-with a relative path will silently get no benefit from the hook.
+**Original problem:** `services.link()` stored whatever path the
+caller passed (relative or absolute), but the PreToolUse hook
+always sees the *absolute* path Claude Code provides. Stored
+relative paths silently failed to match — hook fired but reported
+`skipped: no_link` and surfaced zero requirements.
 
-The Phase E driver works around this by linking with the absolute
-path. **Real users won't know to do this.** This should be either:
-- Fixed in `services.link()` (always store absolute resolved path), or
-- Fixed in `services.context()` (try multiple normalizations), or
-- At minimum surfaced as a `loom doctor` warning when a project's
-  Implementation paths look relative.
+**Fix:** `services.link()` and `services.check()` now resolve the
+input path to absolute via `Path(file_path).resolve()` before
+generating impl_id and storing the Implementation. This brings
+both in line with the existing `spec_link()` behavior. New
+regression test:
+`tests/test_services.py::TestLink::test_relative_path_resolves_to_absolute`.
 
-This bug is likely why some users report "the hook doesn't seem to
-do anything" — it's firing but finding no links.
+**End-to-end verified:** with the fix, `loom link app/services.py`
+(relative) stores the absolute path, the hook fires, `loom context`
+finds the link, the requirement is injected, and the agent
+complies — without the user ever needing to know about absolute
+paths.
+
+**Carry-forward:** existing stores with relative-path
+Implementations created before this fix won't retroactively work.
+A `loom doctor` warning + a one-shot `loom doctor --fix-paths`
+migration would close that loop. Filed as a follow-up; not
+load-bearing for new users.
 
 ### F4: Sonnet hallucinates when given the wrong API and no
 context
@@ -193,11 +198,10 @@ edit size.
    codebase-specific constraint violations" with measurable
    evidence: 7 % → 100 % compliance, N=15 / condition / 3
    scenarios.
-2. **Fix the absolute-vs-relative path bug** before promoting the
-   hook. The current behavior fails silently for the most natural
-   way to use `loom link`. Two-line fix in `services.link` to
-   always resolve absolute, or in `services.context` to try both
-   normalizations.
+2. ~~**Fix the absolute-vs-relative path bug** before promoting
+   the hook.~~ **Done** — `services.link()` and
+   `services.check()` now always resolve to absolute. Regression
+   test in `tests/test_services.py::TestLink`.
 3. **Run a follow-up experiment with Haiku and Opus** to map the
    hook's value across model capacity. Hypothesis: the gap is
    biggest for Sonnet (capable enough to follow injected
