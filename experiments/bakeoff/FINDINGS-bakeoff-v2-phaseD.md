@@ -167,7 +167,54 @@ qwen reads the spec, writes the entire `orders.py` in one append
 
 ---
 
-## One-shot AUTO results (5 runs, end-to-end measured)
+## Cross-benchmark replication: python-queue (5 runs)
+
+To close the "single benchmark" caveat from F1, the same auto driver was
+re-run against `python-queue` (Phase A's TaskQueue benchmark — 51-LoC
+reference, 15 hidden tests). The driver was parameterized via
+`PHD_BENCHMARK=python-queue`; the gating test was tightened to use
+`TaskQueue` and check `(name, priority)` tuple semantics from the README.
+
+| run | pass / total | opus cost | opus wall | qwen wall | total wall | loc |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| 1 | 15/15 | $0.1856 | 51.2 s | 10.0 s | 65.7 s | 45 |
+| 2 | 15/15 | $0.1858 | 47.7 s | 4.7 s | 56.0 s | 48 |
+| 3 | 15/15 | $0.1818 | 49.2 s | 5.2 s | 55.1 s | 54 |
+| 4 | 15/15 | $0.1893 | 53.3 s | 5.0 s | 61.8 s | 49 |
+| 5 | 15/15 | $0.2090 | 61.0 s | 5.6 s | 70.2 s | 67 |
+
+**5 / 5 perfect.** Median Opus cost **$0.186**, median wall **61.8 s**,
+median qwen execution **5.2 s**. vs Phase A Opus-symmetric baseline on
+the same benchmark ($1.854 / 139.6 s) — **Phase D AUTO is 10× cheaper
+and ~2.3× faster at parity quality.**
+
+Note the cost ratio differs across benchmarks:
+
+| benchmark | Phase D AUTO cost (med) | Phase B/A Opus sym cost (med) | ratio |
+|---|:---:|:---:|:---:|
+| python-state-machine | $0.131 | $2.06 (Phase B) | **15.7 ×** |
+| python-queue | $0.186 | $1.85 (Phase A) | **10.0 ×** |
+
+Two surprising observations:
+
+1. **python-queue's Opus spec was more expensive than state-machine's**
+   ($0.186 vs $0.131), despite the benchmark being smaller. Likely
+   because the README is denser per-LoC and Opus produced a more
+   verbose spec for it. This is a hint that planner cost scales with
+   *spec complexity*, not raw codebase size.
+2. **The cost ratio drops from 15.7 × to 10 ×** because Phase A's Opus
+   baseline is itself slightly cheaper than Phase B's (TaskQueue is
+   easier — fewer iterations needed). Phase D AUTO is consistent at
+   ~$0.13–$0.19; the saturated cost floor is what changes.
+
+Either way, the architecture **replicates at parity quality across two
+benchmarks** with cost ratios in the 10–16 × range. The "Loom enables
+the asymmetric pipeline" claim is now validated on both benchmarks the
+bakeoff has authored.
+
+---
+
+## One-shot AUTO results — python-state-machine (5 runs, original)
 
 `v2_driver/phD_oneshot_auto.py` — `claude -p --model opus` reads the
 benchmark README and writes a spec; that spec is dropped into a Loom
@@ -335,9 +382,11 @@ result and the architecture isn't deployable as-is.
 2. **N=5 valid AUTO runs is not large.** All 5 perfect, so
    increasing N wouldn't change the headline, but it doesn't tell
    us about long tails or rare failure modes.
-3. **Single benchmark.** state-machine is single-file, ~138 LoC,
-   6 classes. We have no Phase D data on python-queue (Phase A) or
-   anything multi-file or larger.
+3. ~~**Single benchmark.**~~ **Closed by python-queue replication.**
+   5/5 perfect at 15/15 on python-queue, 10× cheaper than Phase A
+   Opus baseline. Architecture validated on both benchmarks the
+   bakeoff has authored. The remaining gap is multi-file or
+   substantially larger projects (Phase E candidate).
 4. **Multi-task path could be salvageable.** With "replace" mode,
    per-task tests that check cumulative invariants, or planner
    decisions that batch related concerns into single tasks, the

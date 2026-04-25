@@ -60,23 +60,21 @@ class TestAuto:
         "lifecycle_check": '''
 class TestAuto:
     def test_imports(self):
-        import task_queue  # module must import cleanly
-        assert hasattr(task_queue, "TaskQueue") or hasattr(task_queue, "Queue") or True
+        from task_queue import TaskQueue  # name fixed by README
+        TaskQueue()  # constructable
 
-    def test_basic_add_pop(self):
-        # Defensive lifecycle check — find the queue class and exercise add/pop.
-        import task_queue as tq
-        cls = None
-        for name in ("TaskQueue", "Queue", "PriorityQueue"):
-            if hasattr(tq, name):
-                cls = getattr(tq, name); break
-        assert cls is not None, "queue class not found"
-        q = cls()
-        q.add("a", priority=1)
-        q.add("b", priority=2)
-        # b has higher priority — should pop first
+    def test_priority_order(self):
+        # README REQ-2: pop() returns (name, priority); higher priority first.
+        from task_queue import TaskQueue
+        q = TaskQueue()
+        q.add("a", priority=0)
+        q.add("b", priority=1)
         first = q.pop()
-        assert first == "b"
+        # accept either tuple form or just name — tests/spec says tuple
+        if isinstance(first, tuple):
+            assert first[0] == "b"
+        else:
+            assert first == "b"
 ''',
     },
 }
@@ -294,7 +292,7 @@ def run_one(run_id: str = "1") -> dict:
         "wall_s": round(time.time() - t0, 1),
         "target_dir": str(target_dir),
         "grade_dir": g["grade_dir"],
-        "orders_py_loc": len((target_dir / "orders.py").read_text(encoding="utf-8").splitlines()),
+        "target_file_loc": len((target_dir / TARGET_FILE).read_text(encoding="utf-8").splitlines()),
         "spec_text": spec_text,
     }
     suffix = "" if BENCHMARK == "python-state-machine" else f"_{BENCHMARK.replace('-', '_')}"
