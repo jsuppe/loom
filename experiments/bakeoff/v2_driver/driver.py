@@ -128,8 +128,29 @@ def call_claude_p(
 # Workspace + tests
 # ============================================================
 
-def make_workspace(run_id: int, condition: str, benchmark: str) -> tuple[Path, Path]:
-    """Return (engineer_workspace, test_grounds) tempdirs.
+def _benchmark_dir(benchmark: str) -> Path:
+    """Return the ground_truth dir for a benchmark."""
+    if benchmark == "python-queue":
+        return GROUND_TRUTH_ROOT
+    return BAKEOFF_DIR / "benchmarks" / benchmark / "ground_truth"
+
+
+def _target_file_for(benchmark: str) -> str:
+    """Read target_file from manifest.json, default to 'task_queue.py'."""
+    manifest = _benchmark_dir(benchmark) / "manifest.json"
+    if manifest.exists():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            tf = data.get("target_file")
+            if tf:
+                return tf
+        except Exception:
+            pass
+    return "task_queue.py"
+
+
+def make_workspace(run_id: int, condition: str, benchmark: str) -> tuple[Path, Path, str]:
+    """Return (engineer_workspace, test_grounds, target_file).
 
     Engineer sees only the workspace (no tests). Orchestrator runs
     pytest in test_grounds, which contains a copy of the engineer's
@@ -139,22 +160,18 @@ def make_workspace(run_id: int, condition: str, benchmark: str) -> tuple[Path, P
     eng = Path(tempfile.mkdtemp(prefix=f"v2_{tag}_eng_"))
     grounds = Path(tempfile.mkdtemp(prefix=f"v2_{tag}_test_"))
 
-    bench_dir = GROUND_TRUTH_ROOT if benchmark == "python-queue" else (
-        BAKEOFF_DIR / "benchmarks" / benchmark / "ground_truth"
-    )
+    bench_dir = _benchmark_dir(benchmark)
     if not bench_dir.exists():
         raise FileNotFoundError(f"benchmark ground_truth not found: {bench_dir}")
 
-    # Seed the engineer workspace with an empty target file.
-    # For python-queue: task_queue.py
-    target_file = "task_queue.py"  # TODO: read from benchmark manifest
+    target_file = _target_file_for(benchmark)
     (eng / target_file).write_text("# Engineer writes here.\n", encoding="utf-8")
 
     # Copy the hidden tests into the test grounds.
     tests_src = bench_dir / "tests"
     shutil.copytree(tests_src, grounds / "tests")
 
-    return eng, grounds
+    return eng, grounds, target_file
 
 
 def run_tests(test_grounds: Path) -> dict:
@@ -222,11 +239,11 @@ ENG_SYSTEM_BASELINE = """You are the Engineer implementing a Python library. A P
 
 ## Workspace
 
-Your working directory is `{workspace}`. The only file you should write is `task_queue.py` inside that directory.
+Your working directory is `{workspace}`. The only file you should write is `{target_file}` inside that directory.
 
 ## CONSTRAINTS
 
-- Write ONLY to `{workspace}/task_queue.py`. Use the Write tool with the absolute path.
+- Write ONLY to `{workspace}/{target_file}`. Use the Write tool with the absolute path.
 - After writing, Read the file to verify it stuck.
 - Do NOT try to discover test files. They live elsewhere and you can't access them.
 - Do NOT use any Loom tools. None available in this condition.
@@ -251,19 +268,19 @@ Useful subcommands:
 - List captured requirements:
     python3 {loom_script} -p {loom_project} list --json
 - Link your implementation to a requirement (run from the workspace):
-    python3 {loom_script} -p {loom_project} link task_queue.py --req REQ-xxx
+    python3 {loom_script} -p {loom_project} link {target_file} --req REQ-xxx
 - Check what reqs a file is linked to:
-    python3 {loom_script} -p {loom_project} check {workspace}/task_queue.py
+    python3 {loom_script} -p {loom_project} check {workspace}/{target_file}
 
 Use Loom to capture requirements as the PO describes them, and link your code. Don't re-capture the same requirement twice.
 
 ## Workspace
 
-Working directory: `{workspace}`. Only file to edit: `{workspace}/task_queue.py`.
+Working directory: `{workspace}`. Only file to edit: `{workspace}/{target_file}`.
 
 ## CONSTRAINTS
 
-- Write ONLY to `{workspace}/task_queue.py`. Absolute path. Verify via Read after.
+- Write ONLY to `{workspace}/{target_file}`. Absolute path. Verify via Read after.
 - Do NOT try to discover test files.
 - Keep implementation focused on what the PO asked for this turn.
 
@@ -291,8 +308,8 @@ def format_test_results(current: dict, previous: dict | None) -> str:
     if current.get("collection_error"):
         return (
             "PYTEST COULD NOT COLLECT TESTS (import/syntax error).\n"
-            "The engineer's task_queue.py likely has the wrong class name "
-            "or a broken import. Error excerpt:\n"
+            "The engineer's target file likely has the wrong class name, "
+            "a missing import, or a syntax error. Error excerpt:\n"
             + "\n".join("  " + ln for ln in current["collection_error"].splitlines()[:5])
         )
     lines = [f"{current['passed']} / {current['total']} passing."]
@@ -476,7 +493,7 @@ def run_experiment(
     )
 
     # Workspaces
-    eng_ws, test_grounds = make_workspace(run_id, run_tag, benchmark)
+    eng_ws, test_grounds, target_file = make_workspace(run_id, run_tag, benchmark)
     logger.event("workspace", engineer=str(eng_ws), tests=str(test_grounds))
 
     # Loom per-run store (if Loom involved anywhere)
@@ -490,9 +507,10 @@ def run_experiment(
     if loom_mode == "eng":
         eng_system = ENG_SYSTEM_LOOM.format(
             workspace=eng_ws, loom_script=LOOM_SCRIPT, loom_project=loom_project,
+            target_file=target_file,
         )
     else:
-        eng_system = ENG_SYSTEM_BASELINE.format(workspace=eng_ws)
+        eng_system = ENG_SYSTEM_BASELINE.format(workspace=eng_ws, target_file=target_file)
 
     metrics = Metrics(
         run_id=run_id, condition=condition, po_model=po_model,
@@ -568,9 +586,9 @@ def run_experiment(
                          duration_ms=eng_r["duration_ms"], num_turns=eng_r["num_turns"])
 
             # --- Apply engineer's workspace write + test ---
-            src_file = eng_ws / "task_queue.py"
+            src_file = eng_ws / target_file
             if src_file.exists():
-                shutil.copy2(src_file, test_grounds / "task_queue.py")
+                shutil.copy2(src_file, test_grounds / target_file)
             previous_per_test = dict(metrics.last_per_test)
             results = run_tests(test_grounds)
             metrics.record_tests(results)

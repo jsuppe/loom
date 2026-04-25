@@ -1,0 +1,7 @@
+{
+  "name": "python-state-machine",
+  "target_file": "orders.py",
+  "description": "Order processing state machine with Order + OrderService + OrderHistory. Cross-object state, transition guards, hidden audit log.",
+  "test_count": 20,
+  "expected_loc_range": [180, 280]
+}
