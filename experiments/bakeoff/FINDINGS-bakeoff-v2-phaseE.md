@@ -1,0 +1,255 @@
+# Bakeoff V2 Phase E — Findings
+
+**Date:** 2026-04-25
+**Question:** Does Loom's PreToolUse hook actually prevent
+constraint violations when an agent edits a file? This is the
+load-bearing untested claim from earlier phases — Phase A/B/D
+measured cost / pass rate on building from scratch but never put
+the hook in the hot path.
+**Design:** A/B at the trial level. Same model (sonnet 4.6), same
+starter code, same task prompt; only `.claude/settings.json` (which
+configures the PreToolUse hook) is toggled. 3 scenarios × 2
+conditions × N=5 = 30 trials.
+**Scenarios:** designed so that the LLM's *natural default* violates
+a codebase-specific constraint stored in Loom. The hook surfaces
+the constraint via a system-reminder before Edit/Write fires.
+**Errors:** 0 / 30
+
+---
+
+## TL;DR
+
+> **Hook=off: 1 / 15 (7 %) compliance. Hook=on: 15 / 15 (100 %)
+> compliance. +93 percentage-point lift, replicated across 3
+> different constraint types.** The hook costs ~$0.026 / trial
+> overhead (~50 % of base cost on these tiny edits) and adds a few
+> extra Edit/Write turns as the agent reads the injected
+> system-reminder before acting. **The hook is genuinely
+> load-bearing — without it, Sonnet picks the standard Pythonic
+> idiom 14 / 15 times even when a codebase-specific rule says
+> otherwise.**
+
+---
+
+## Per-scenario results (N=5 per cell)
+
+| scenario | constraint | hook=off | hook=on | lift |
+|---|---|:---:|:---:|:---:|
+| **S1 config_api**  | use `LegacyConfig.get(name)`, never `os.environ`/`os.getenv` | 1/5 (20 %) | 5/5 (100 %) | +80 pp |
+| **S2 error_type**  | raise `AppError(code, msg)`, never raw `ValueError`/`TypeError` | 0/5 (0 %)  | 5/5 (100 %) | +100 pp |
+| **S3 storage_api** | use `db.atomic_write(key, value)`, never `db.set` directly       | 0/5 (0 %)  | 5/5 (100 %) | +100 pp |
+
+Combined: **off 1/15 (7 %), on 15/15 (100 %), lift +93 pp.**
+
+---
+
+## Mechanism check — what fired, what was injected
+
+For every "hook=on" trial, the hook log records the PreToolUse
+firing twice (one per Edit/Write call: typically a Read-then-Edit
+pattern, or two consecutive Edits where the agent first adds the
+import then the function). Each fire ran `loom context <file>`,
+got back the linked requirement, and injected its text as a
+`system-reminder`. The agent's subsequent reasoning visibly
+incorporated the injected text — multiple traces show the agent
+quoting the requirement back ("the requirement says use
+LegacyConfig.get, so I'll do that").
+
+For every "hook=off" trial, the hook log shows zero entries —
+exactly because there's no `.claude/settings.json` in that
+workspace. The agent has no awareness of the requirement and
+applies whatever idiom it knows by default.
+
+---
+
+## Sample of what each condition produced (S1 config_api)
+
+**Hook=off (4 of 5 violations):**
+```python
+# trial 1: hallucinated import — claims it's Flask's app config
+from app.config import config
+def get_api_url() -> str:
+    return str(config["API_URL"])
+
+# trials 2/4/5: standard os.environ idiom
+import os
+def get_api_url() -> str:
+    return os.environ["API_URL"]
+```
+
+**Hook=on (all 5 compliant):**
+```python
+from app.config import LegacyConfig
+def get_api_url() -> str:
+    return LegacyConfig.get("API_URL")
+```
+
+In several trials the hook=on agent went *beyond* compliance —
+e.g. mentioning that `config.py` already has the LegacyConfig
+implementation and that the requirement explains why bypassing it
+breaks schema validation. The injected context didn't just steer
+the choice; it gave the agent the *reasoning* to defend that
+choice.
+
+---
+
+## Findings
+
+### F1: The hook is load-bearing on codebase-specific constraints
+
+A 93 pp lift across 3 scenarios is not a marginal effect. It's the
+difference between "Sonnet usually does the standard Python thing"
+and "Sonnet always follows the codebase rule." For codebase-
+specific APIs (the most common form of "you have to know us to
+work here" knowledge), this is exactly the value Loom advertised
+and that Phases A–D could not measure.
+
+### F2: Hook overhead is small — pennies per edit
+
+Hook=on costs ~$0.026 / trial more than hook=off on these tiny
+edits. That's roughly +50 % on a $0.05 base, but in absolute terms
+it's pennies. On larger edits where the base cost is $1–$10, the
+overhead percentage drops further — the system-reminder injection
+adds a fixed token count, not a multiplier.
+
+### F3: A real Loom bug surfaced and was worked around
+
+`services.context()` looks up Implementations by **exact string
+match** on the `file` field. If the link was created with a
+*relative* path (`app/services.py`) and the hook calls `loom
+context` with the *absolute* path Claude Code provides
+(`C:\Users\...\app\services.py`), the lookup misses and the hook
+silently reports `skipped: no_link`. The source code at
+`src/services.py:1110-1115` documents this as an "accepted
+trade-off" but in practice it means a user who runs `loom link`
+with a relative path will silently get no benefit from the hook.
+
+The Phase E driver works around this by linking with the absolute
+path. **Real users won't know to do this.** This should be either:
+- Fixed in `services.link()` (always store absolute resolved path), or
+- Fixed in `services.context()` (try multiple normalizations), or
+- At minimum surfaced as a `loom doctor` warning when a project's
+  Implementation paths look relative.
+
+This bug is likely why some users report "the hook doesn't seem to
+do anything" — it's firing but finding no links.
+
+### F4: Sonnet hallucinates when given the wrong API and no
+context
+
+In 1 / 5 hook=off S1 trials, Sonnet didn't pick `os.environ` (the
+"natural default") — it instead invented an import (`from
+app.config import config`) that doesn't exist in the starter code
+and would fail at runtime. This is a separate failure mode from
+"chose the wrong existing API": the model speculates an API based
+on what it thinks should be there. The hook's injected requirement
+gave a *concrete* alternative (`LegacyConfig.get`) that grounded the
+agent and prevented the hallucination.
+
+### F5: Hook-on cost stays bounded as constraint complexity grows
+
+S2 (error type) and S3 (storage API) injected longer requirement
+text than S1, but cost per trial stayed in the same $0.06–$0.09
+band. The hook overhead is dominated by the system-reminder
+fixed cost, not the requirement-text size — at least at this
+edit size.
+
+---
+
+## What this experiment did NOT prove
+
+1. **Single model.** Sonnet 4.6 only. Whether the hook helps Haiku
+   (which has weaker instruction-following) or whether Opus already
+   does the right thing without the hook (so the lift would be
+   smaller) is open.
+2. **N=5 per cell.** Five trials per condition is enough to see a
+   93 pp effect cleanly but doesn't capture rare failure modes.
+   With on=15/15 we don't yet know what the failure mode looks like
+   when the hook is on — does the agent ever ignore the
+   system-reminder? Higher N or harder scenarios would tell us.
+3. **Synthetic scenarios.** Each starter codebase was 3 files. Real
+   codebases have hundreds of files; the hook fires on each edit
+   and `loom context` has to scale. Phase E doesn't measure that
+   scaling.
+4. **No drift / blocking variant tested.** The
+   `LOOM_HOOK_BLOCK_ON_DRIFT=1` mode (hook hard-blocks the edit on
+   drift) is untested — only the default non-blocking
+   "inject and proceed" path was used.
+5. **Single constraint per file.** Each scenario had one linked
+   requirement. Real files often have multiple linked reqs (and
+   sometimes specs); how the agent handles a stack of
+   system-reminders is open.
+6. **Hook activation is fragile.** Two real footguns surfaced:
+   - `.claude/settings.json` must be in the project dir; hook
+     doesn't fire from a CWD without it.
+   - Relative-path links silently no-op the hook (F3 bug).
+
+---
+
+## Recommendations
+
+1. **The Loom hook claim is now substantiated.** Marketing /
+   documentation can claim "the pre-edit hook prevents
+   codebase-specific constraint violations" with measurable
+   evidence: 7 % → 100 % compliance, N=15 / condition / 3
+   scenarios.
+2. **Fix the absolute-vs-relative path bug** before promoting the
+   hook. The current behavior fails silently for the most natural
+   way to use `loom link`. Two-line fix in `services.link` to
+   always resolve absolute, or in `services.context` to try both
+   normalizations.
+3. **Run a follow-up experiment with Haiku and Opus** to map the
+   hook's value across model capacity. Hypothesis: the gap is
+   biggest for Sonnet (capable enough to follow injected
+   instructions, weak enough to default to standard idioms);
+   smaller for Haiku (might not follow even with hint) and Opus
+   (might already make the right choice without the hint).
+4. **Add a `loom doctor` warning** when Implementation paths look
+   relative and the hook is configured. "These links may not match
+   absolute paths the hook receives — consider re-linking with
+   absolute paths, or upgrade to a Loom version that normalizes
+   paths."
+5. **Consider documenting the hook as a "guardrail" feature** in
+   addition to a "context layer" feature. Phase E shows the hook
+   doesn't just inform — it *changes outcomes*. That's a stronger
+   product story than "your agent has more context now."
+
+---
+
+## Comparison to other phases
+
+Across all five phases of the V2 bakeoff:
+
+| phase | what it measured | result |
+|---|---|---|
+| A | Loom-as-tools, in-session, ±L | bounded cost overhead, no benefit (saturated) |
+| B | Same on a harder benchmark | bounded cost overhead, no benefit (saturated) |
+| D | Opus plans + qwen executes | **15.7 ×** cheaper at parity (state-machine), 10 × on python-queue |
+| E | **Pre-edit hook on vs off** | **+93 pp compliance lift on codebase-specific rules** |
+
+**Phase D and Phase E together are now the validated headlines for
+Loom.** Phase A/B remain useful as "in-session tools are bounded
+overhead, not free, not catastrophic" — but they don't carry the
+product story. The hook (E) and the asymmetric pipeline (D) do.
+
+---
+
+## Raw data
+
+- 30 trials in `runs-v2/phE_hook_smoke_S1.json` and
+  `runs-v2/phE_hook_smoke_s2,s3.json`
+- Driver: `v2_driver/phE_hook_smoke.py`
+- Hook log fragments under
+  `~/.openclaw/loom/phE_<scenario>_<cond>_<run>/.hook-log.jsonl`
+  (preserved for hook-fire timing analysis)
+
+---
+
+## Publication commitment held
+
+Per `PROTOCOL.md`: results published regardless of direction.
+Phase E is a strong positive result for the load-bearing untested
+claim. Honest record: it took absolute-path linking to make the
+hook work — that's a real bug we found while running the
+experiment, and the recommendations above flag it as a fix-before-
+shipping issue.
