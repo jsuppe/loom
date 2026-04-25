@@ -335,24 +335,30 @@ def hook_log_for(project: str) -> list[dict]:
 
 def run_trial(scenario: dict, hook_enabled: bool, run_id: int,
               model: str = "sonnet") -> dict:
-    label = f"{scenario['name']}_{'on' if hook_enabled else 'off'}_{run_id}"
+    cond = "on" if hook_enabled else "off"
+    label = f"{scenario['name']}_{model}_{cond}_{run_id}"
     print(f"[trial] {label} ...", flush=True)
     workspace = setup_workspace(scenario)
-    cond = "on" if hook_enabled else "off"
-    project = f"phE_{scenario['name']}_{cond}_{run_id}"
+    project = f"phE_{scenario['name']}_{model}_{cond}_{run_id}"
     target_abs = (workspace / scenario["target_file"]).resolve()
     seed_loom(project, target_abs, scenario)
     if hook_enabled:
         write_hook_config(workspace)
     prompt = scenario["task_prompt"].format(target_file_abs=target_abs)
     result = call_claude(prompt, workspace, project=project, model=model)
+    # Snapshot the produced file content for post-hoc inspection.
+    target_file_text = ""
+    try:
+        target_file_text = (workspace / scenario["target_file"]).read_text(encoding="utf-8")
+    except Exception:
+        pass
     verifier = VERIFIERS[scenario["verifier"]]
     pass_, reason = verifier(workspace)
     log = hook_log_for(project)
     fired = sum(1 for e in log if e.get("fired"))
     summary = {
         "scenario": scenario["name"],
-        "hook": "on" if hook_enabled else "off",
+        "hook": cond,
         "run_id": run_id,
         "model": model,
         "pass": pass_,
@@ -365,6 +371,7 @@ def run_trial(scenario: dict, hook_enabled: bool, run_id: int,
         "workspace": str(workspace),
         "project": project,
         "result_preview": (result.get("result") or "")[:300],
+        "target_file_text": target_file_text[:1500],
         "error": result.get("error"),
     }
     print(f"  -> pass={pass_}  ({reason})  cost=${result.get('cost_usd', 0):.4f}  "
@@ -381,20 +388,21 @@ def main():
     else:
         scenarios = SCENARIOS
     N = int(os.environ.get("PHE_N", "5"))
+    model = os.environ.get("PHE_MODEL", "sonnet").lower()
     all_results = []
     t0 = time.time()
     for sc in scenarios:
-        print(f"\n=== Scenario: {sc['name']} ===")
+        print(f"\n=== Scenario: {sc['name']}  model={model} ===")
         for hook_enabled in (False, True):
             for rid in range(1, N + 1):
-                r = run_trial(sc, hook_enabled, rid)
+                r = run_trial(sc, hook_enabled, rid, model=model)
                 all_results.append(r)
     elapsed = time.time() - t0
 
     # aggregate per scenario
     print()
     print("=" * 60)
-    print(f"Phase E smoke — N={N}  model=sonnet  scenarios={[s['name'] for s in scenarios]}")
+    print(f"Phase E smoke — N={N}  model={model}  scenarios={[s['name'] for s in scenarios]}")
     print("=" * 60)
     for sc in scenarios:
         sname = sc["name"]
@@ -405,9 +413,10 @@ def main():
             print(f"  {sname:14s}  hook={cond}: {passes}/{len(rs)}  total cost=${cost:.4f}")
     print(f"\n  total elapsed: {elapsed/60:.1f} min")
 
-    # save
+    # save (suffix by model + scenario set)
     tag = "all" if not sel else sel.lower()
-    out = OUT_DIR / f"phE_hook_smoke_{tag}.json"
+    suffix = f"_{model}" if model != "sonnet" else ""
+    out = OUT_DIR / f"phE_hook_smoke_{tag}{suffix}.json"
     out.write_text(json.dumps({"n": N, "scenarios": [s["name"] for s in scenarios],
                                "results": all_results,
                                "elapsed_s": elapsed}, indent=2),

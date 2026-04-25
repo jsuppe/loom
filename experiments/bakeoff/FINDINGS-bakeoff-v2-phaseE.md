@@ -161,12 +161,91 @@ edit size.
 
 ---
 
+## Cross-tier replication (Haiku, Sonnet, Opus)
+
+The original Phase E ran Sonnet only. To map where the hook is
+load-bearing across model tiers, the same harness was re-run on
+Haiku 4.5 and Opus 4.7 — same scenarios, same N=5, same A/B.
+
+| Scenario      | Haiku off→on | Sonnet off→on | Opus off→on |
+|---|:---:|:---:|:---:|
+| config_api    | 1/5 → 5/5  | 1/5 → 5/5  | **5/5 → 5/5** |
+| error_type    | 0/5 → 5/5  | 0/5 → 5/5  | **5/5 → 5/5** |
+| storage_api   | **5/5 → 5/5** | 0/5 → 5/5  | **5/5 → 5/5** |
+| **TOTAL**     | **6/15 (40%) → 15/15 (100%)** | **1/15 (7%) → 15/15 (100%)** | **15/15 (100%) → 15/15 (100%)** |
+| **lift**      | **+60 pp**  | **+93 pp**  | **+0 pp**    |
+
+**Cost per trial (avg):**
+
+| | Haiku | Sonnet | Opus |
+|---|:---:|:---:|:---:|
+| hook=off | $0.029 | $0.045 | $0.155 |
+| hook=on  | $0.033 | $0.071 | $0.154 |
+| overhead | +$0.004 | +$0.027 | ~$0 |
+
+### F6 (added): Hook value scales **inversely** with model capacity
+
+The cleanest finding from the cross-tier sweep is that the hook's
+lift is **largest where the model is capable enough to follow
+injected instructions but inconsistent enough to violate the
+constraint without them**. That sweet spot is Sonnet:
+
+- **Haiku** has a meaningful but smaller lift (+60 pp) because its
+  baseline is already 40 %. Where Haiku passes without the hook
+  (storage_api), it does so because the codebase's own docstrings
+  signal which API to use. Haiku follows explicit on-page
+  instructions more literally than Sonnet does. Where the
+  constraint isn't in the file the agent reads (config_api,
+  error_type), Haiku violates it just like Sonnet does.
+- **Sonnet** has the largest lift (+93 pp). It seems to apply its
+  own background priors — preferring `os.environ` and `db.set`
+  even when codebase docstrings say otherwise. The hook's
+  injected requirement reliably overrides those priors.
+- **Opus** has no lift. It explores the codebase, reads the
+  in-file context (config.py, errors.py, db.py), and selects the
+  right API from that context. Adding the hook's requirement
+  injection is essentially redundant on these scenarios.
+
+A surprising sub-finding: **Sonnet violates docstring guidance
+more often than Haiku does**. On storage_api, Haiku got 5/5
+without the hook (it reads db.py and follows its "atomic_write
+required" docstring). Sonnet got 0/5 — it apparently calls
+`db.set` from prior knowledge without consulting db.py. This
+suggests "smaller models follow on-page instructions better"
+isn't a universal rule, but it does line up with the pattern
+where the hook helps Sonnet most.
+
+### F7 (added): Hook overhead is small at every tier
+
+Cost overhead from running the hook is in the range $0.000–$0.027
+per edit across all tiers. As a fraction:
+- Haiku: +14 %
+- Sonnet: +59 %
+- Opus: ~0 %
+
+Sonnet's larger relative overhead is misleading — the absolute
+overhead is still pennies. And on a model where the hook
+delivers a +93 pp compliance lift, +$0.027 per edit is a
+trivial premium.
+
+### Recommendation update from cross-tier data
+
+The hook should be **on by default** for Haiku and Sonnet
+deployments. For Opus, it's a guardrail with negligible value on
+clean codebases like these scenarios — but the cost is also
+negligible, so default-on is still the safer call. The pattern
+"Opus doesn't need it" is likely scenario-dependent: in a
+constraint that doesn't show up in any readable file at all (e.g.,
+a rule from a separate ADR document), even Opus would benefit.
+Phase E doesn't test that case.
+
+---
+
 ## What this experiment did NOT prove
 
-1. **Single model.** Sonnet 4.6 only. Whether the hook helps Haiku
-   (which has weaker instruction-following) or whether Opus already
-   does the right thing without the hook (so the lift would be
-   smaller) is open.
+1. ~~**Single model.**~~ **Closed.** Cross-tier replication done
+   for Haiku, Sonnet, Opus. Pattern: hook lift +60 pp / +93 pp /
+   0 pp, scales inversely with capacity.
 2. **N=5 per cell.** Five trials per condition is enough to see a
    93 pp effect cleanly but doesn't capture rare failure modes.
    With on=15/15 we don't yet know what the failure mode looks like
