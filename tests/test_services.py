@@ -656,6 +656,41 @@ class TestLink:
         assert len(impls) == 1
         assert impls[0].id == result["impl_id"]
 
+    def test_rationale_surfaced_in_context_briefing(
+        self, store, fake_embedding, tmp_path
+    ):
+        """Phase G regression: rationale was stored on Requirement and
+        round-tripped through get_requirement, but services.context() and
+        services.check() filtered it out before reaching the hook. The
+        agent never saw the *why* behind a rule. Phase G surfaces it.
+        """
+        result = services.extract(
+            store, domain="data",
+            value="use the wrapper, not the raw API",
+            rationale="raw API has caused production incidents 2024-09-12 and 2024-12-03; wrapper enforces retry semantics",
+        )
+        rid = result["req_id"]
+        f = tmp_path / "service.py"
+        f.write_text("x = 1\n", encoding="utf-8")
+        services.link(store, str(f), req_ids=[rid])
+
+        # context() must surface rationale on each requirement entry.
+        ctx = services.context(store, str(f))
+        assert ctx["linked"] is True
+        reqs = ctx["requirements"]
+        assert len(reqs) == 1
+        assert reqs[0]["rationale"] == (
+            "raw API has caused production incidents 2024-09-12 and 2024-12-03; "
+            "wrapper enforces retry semantics"
+        )
+
+        # check() must surface rationale on each requirement entry.
+        chk = services.check(store, str(f))
+        assert chk["linked"] is True
+        chk_reqs = chk["requirements"]
+        assert len(chk_reqs) == 1
+        assert chk_reqs[0]["rationale"] == reqs[0]["rationale"]
+
     def test_content_drift_detected_after_external_edit(
         self, store, fake_embedding, tmp_path
     ):

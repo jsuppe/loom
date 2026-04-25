@@ -1082,6 +1082,7 @@ def check(
                 "status": req.status,
                 "drifted": drifted,
                 "superseded_at": req.superseded_at,
+                "rationale": req.rationale,
             })
 
     return {
@@ -1180,6 +1181,7 @@ def context(store: LoomStore, file_path: str) -> dict[str, Any]:
                 "status": req.status,
                 "superseded": req.superseded_at is not None,
                 "superseded_at": req.superseded_at,
+                "rationale": req.rationale,
                 "lines": lines,
             }
 
