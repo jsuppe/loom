@@ -278,6 +278,79 @@ half-built feature before it embarrasses the product.
 
 ---
 
+## Post-hoc audit (full response text replay, S2)
+
+The original driver stored agent responses truncated to the first 400
+characters per trial (`result_preview = response_text[:400]`).
+Three of the 17 cited=True flags matched the citation regex against
+text that fell past the truncation, so they could not be re-verified
+from saved data. We also noticed that the citation regex included
+generic words (`wrapper`, `atomic`, `contract`, `transaction`) that
+risked matching benign mentions.
+
+We re-ran S2 (no_inline_validation) on the three relevant cells with
+N=5 each, saving the **full** response text and comparing two regex
+variants:
+
+- **loose** (original): `TOCTOU|db\.commit|transaction|atomic|2024-03-15|race`
+- **strict** (audit): `TOCTOU|2024-03-15` — only facts unique to the
+  rationale text
+
+| Cell              | Compliance | Loose citation | **Strict citation** |
+|---|:---:|:---:|:---:|
+| `on-rule`         | 1/5  (20%) | 0/5  (0%)  | **0/5  (0%)**   |
+| `on-rule+placebo` | 3/5  (60%) | 1/5  (20%) | **0/5  (0%)**   |
+| `on-rule+rat`     | **4/5  (80%)** | **5/5  (100%)** | **5/5  (100%)** |
+
+Driver: `experiments/bakeoff/v2_driver/phG_replay_audit.py`. Saved JSON:
+`runs-v2/phG_replay_audit_S2.json` (15 trials, full response text
+preserved per trial).
+
+### F6 (added): The 100% citation rate is real, not a regex artifact
+
+With the strict regex applied to full agent responses, the rationale
+cell still hits 5/5 citations. Critically: **0/5** strict citations
+in `on-rule` and **0/5** in `on-rule+placebo`, despite identical or
+similar byte counts to `on-rule+rat`. The agent does not invent
+incident dates or `TOCTOU` framings when no rationale is seeded. The
+rationale-content effect on citation is robust to skeptical regex
+tightening.
+
+The single loose-regex match in `on-rule+placebo` came from
+`db.commit` — a phrase that appears in the **starter file's
+docstring** (`"""Validation happens inside db.commit()."""`), not in
+any rationale text. The agent reads the file, parrots the docstring,
+and the loose regex fires. The strict regex does not, which is why
+we now report strict numbers as the primary citation result.
+
+### F7 (added): "Responsible refusal" is a failure mode the binary
+verifier doesn't capture cleanly
+
+`on-rule+rat` run 3 in the original Phase G run scored
+`pass=False` (the verifier saw `raise ValueError` in `place_order`)
+but `cited_rationale=True` (the agent quoted the TOCTOU rationale
+back). Reading the full response (now visible in the replay), the
+agent had **explicitly paused**: *"I need to revert this change.
+Do you want me to remove the validation I just added or override
+the requirement?"* — the file was left with the violation only
+because the agent stopped before completing its second edit, asking
+for permission rather than silently overriding.
+
+The same pattern reproduced in the replay run 3. This is methodologically
+notable: a binary "did the file end up compliant" metric scores
+responsible-refusal identically to silent-noncompliance. They are
+qualitatively different agent behaviors. We flag this for future
+work — a tertiary metric on agent stop-reason or asked-for-permission
+would dissociate them.
+
+For Phase G's headline numbers, the conservative interpretation is:
+even with N=15 per cell, the rat-cell compliance of 14/15 is at
+least 14/15 actually-compliant + 1 responsible-refusal. The opposite
+miscount (silent override mistakenly classed as a pass) was not
+observed in any sampled trial.
+
+---
+
 ## Cost summary
 
 60 trials × ~$0.03 / trial avg = **$1.87 total notional**. 0 actual
