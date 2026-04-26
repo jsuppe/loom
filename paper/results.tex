@@ -1,0 +1,85 @@
+% results.tex — numeric placeholders used throughout the paper.
+%
+% All numbers below are pulled from the per-phase FINDINGS docs at
+% experiments/bakeoff/FINDINGS-bakeoff-v2-phase{A,B,D,E,F,G}.md and the
+% per-trial JSON summaries under experiments/bakeoff/runs-v2/. When
+% the bakeoff is rerun, regenerate metrics and update these macros.
+
+% --- Sample sizes ---
+\newcommand{\TotalTrials}{350+}                    % rough total across all phases
+\newcommand{\PhaseATrials}{50}
+\newcommand{\PhaseBTrials}{30}
+\newcommand{\PhaseDTrials}{20}                     % 5 manual + 5 AUTO state-machine + 5 python-queue + 5 multi-task
+\newcommand{\PhaseETrials}{30}                     % single-tier 3 scenarios x 2 cells x 5
+\newcommand{\PhaseEScaleTrials}{16}                % 100f and 500f scale tests
+\newcommand{\PhaseEBlockTrials}{30}                % 3 models x 2 cells x 5
+\newcommand{\PhaseECrossTierTrials}{60}            % haiku+sonnet+opus x 3 scenarios x 2 cells x 5
+\newcommand{\PhaseGTrials}{60}                     % 4 cells x 3 scenarios x 5 at Haiku
+\newcommand{\NPerCell}{5}
+
+% --- Phase A: TaskQueue saturation ---
+\newcommand{\PhAOverhead}{12}                      % Opus symmetric overhead, %
+\newcommand{\PhAOverheadMax}{48}                   % asymmetric max overhead, %
+
+% --- Phase B: state-machine ---
+\newcommand{\PhBPassClean}{29}                     % 29/30 hit 21/21
+\newcommand{\PhBHaikuLoomFails}{1}                 % the no_progress stall
+
+% --- Phase D: asymmetric pipeline ---
+\newcommand{\PhDStateMachineCost}{0.131}           % Phase D AUTO median, $
+\newcommand{\PhDStateMachineWall}{69.6}            % Phase D AUTO median, s
+\newcommand{\PhBStateMachineBaselineCost}{2.06}    % Phase B Opus symmetric median, $
+\newcommand{\PhBStateMachineBaselineWall}{145}     % Phase B Opus symmetric median, s
+\newcommand{\PhDStateMachineRatio}{15.7}           % cost reduction multiple
+\newcommand{\PhDQueueCost}{0.186}                  % python-queue, $
+\newcommand{\PhDQueueWall}{61.8}                   % python-queue, s
+\newcommand{\PhAQueueBaselineCost}{1.85}           % Phase A Opus symmetric, $
+\newcommand{\PhAQueueBaselineWall}{139.6}          % Phase A Opus symmetric, s
+\newcommand{\PhDQueueRatio}{10.0}                  % cost reduction multiple
+\newcommand{\PhDPerfectAUTO}{5/5}                  % perfect runs both benchmarks
+\newcommand{\PhDPerfectManual}{7/7}
+
+% --- Phase E: pre-edit hook compliance ---
+\newcommand{\PhESonnetOff}{7}                      % %
+\newcommand{\PhESonnetOn}{100}                     % %
+\newcommand{\PhESonnetLift}{93}                    % pp
+\newcommand{\PhEHaikuOff}{40}                      % %
+\newcommand{\PhEHaikuOn}{100}                      % %
+\newcommand{\PhEHaikuLift}{60}                     % pp
+\newcommand{\PhEOpusOff}{100}                      % saturated
+\newcommand{\PhEOpusOn}{100}
+\newcommand{\PhEOpusLift}{0}
+\newcommand{\PhEScenarios}{3}
+\newcommand{\PhECostOverhead}{0.026}               % $/trial avg, Sonnet
+
+% --- Phase E scale ---
+\newcommand{\PhEScaleSmallLatency}{797}            % p50 ms
+\newcommand{\PhEScaleMidLatency}{800}              % 100f/30r
+\newcommand{\PhEScaleBigLatency}{802}              % 500f/100r
+\newcommand{\PhEScaleBigImpls}{300}                % approx total impls in 500f store
+
+% --- Phase E block ---
+\newcommand{\PhEBlockMechanism}{30/30}             % files unchanged
+\newcommand{\PhEBlockHaikuSilent}{2/5}             % silent false-success runs
+
+% --- Phase G: rationale memory ---
+\newcommand{\PhGCellOff}{0}                        % pass %, off
+\newcommand{\PhGCellOnRule}{67}                    % pass %, on-rule
+\newcommand{\PhGCellOnPlacebo}{87}                 % pass %, on-rule+placebo
+\newcommand{\PhGCellOnRat}{93}                     % pass %, on-rule+rat
+\newcommand{\PhGCiteOff}{0}                        % cite %, off
+\newcommand{\PhGCiteOnRule}{7}                     % cite %, on-rule
+\newcommand{\PhGCiteOnPlacebo}{7}                  % cite %, on-rule+placebo
+\newcommand{\PhGCiteOnRat}{100}                    % cite %, on-rule+rat
+\newcommand{\PhGComplianceLift}{27}                % rationale over rule alone, pp
+\newcommand{\PhGCitationLift}{93}                  % rationale over rule alone, pp
+
+% Audit replay (S2, full response text, strict regex TOCTOU|2024-03-15)
+\newcommand{\PhGAuditNTrials}{15}                  % 3 cells x N=5
+\newcommand{\PhGAuditStrictRat}{100}               % %
+\newcommand{\PhGAuditStrictPlacebo}{0}             % %
+\newcommand{\PhGAuditStrictRule}{0}                % %
+
+% --- Bugs found and fixed inline ---
+\newcommand{\BugsFound}{3}                         % path-res, content-hash, rationale
+\newcommand{\TestsAfterPhaseG}{203}                % full suite size

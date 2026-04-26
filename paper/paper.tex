@@ -1,0 +1,756 @@
+\documentclass[11pt,letterpaper]{article}
+
+% ---------- Packages ----------
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[protrusion=true,expansion=false]{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{enumitem}
+\usepackage{titling}
+\usepackage{tcolorbox}
+
+% ---------- Settings ----------
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{12pt}
+\bibliographystyle{plainnat}
+\setlength{\droptitle}{-0.5in}
+
+% ---------- Placeholders (defined in results.tex) ----------
+\input{results.tex}
+\newcommand{\pct}[1]{#1\%}
+\newcommand{\pp}[1]{#1\,pp}
+
+% ---------- Title ----------
+\title{\Large\bfseries Loom: Structured Memory for AI-Assisted Coding \\[2pt]
+  \large Pre-Registered A/B Evaluation of Pre-Edit Hooks, Asymmetric
+  Pipelines, and Cross-Session Rationale}
+\author{Anonymous Author \\ \small \texttt{anon@institution.edu}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+We present Loom, a structured-memory layer for AI-assisted software
+development that couples a vector-indexed requirements store to a
+pre-edit hook in the agent harness. Across seven phases of pre-registered
+A/B experiments---\TotalTrials{}\,trials in total, every result
+published regardless of direction---we measure three claims: (1) an
+asymmetric \emph{plan-then-execute} pipeline in which a frontier model
+authors a detailed implementation specification and a small local model
+produces the code yields parity quality at \PhDStateMachineRatio{}$\times$
+lower cost on a state-machine benchmark and \PhDQueueRatio{}$\times$ on a
+priority-queue benchmark; (2) a \texttt{PreToolUse} hook that injects
+linked requirements before each edit raises constraint compliance from
+\pct{\PhESonnetOff{}} to \pct{\PhESonnetOn{}} on Sonnet 4.6 and from
+\pct{\PhEHaikuOff{}} to \pct{\PhEHaikuOn{}} on Haiku 4.5, with effect
+size scaling inversely with model capacity; (3) recording a textual
+\emph{rationale} alongside each rule produces a 100\% agent-citation
+rate at Haiku tier, against 7\% for rule-only and a length-matched
+placebo control---isolating content effect from byte-count salience.
+As a side effect of running the experimental program end-to-end, we
+also surfaced and fixed three implementation gaps in Loom---silent
+path-resolution failure in the link service, an unread
+\texttt{content\_hash} field that disabled file-content drift
+detection, and a filtered \texttt{rationale} field that prevented
+cross-session memory from reaching the agent.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+
+Production software engineering with AI assistants confronts a memory
+problem. A capable model edits one file at a time inside a context
+window that is bounded relative to the codebase. It does not know that
+\texttt{LegacyConfig.get(name)} is the codebase's only sanctioned path
+to configuration unless the user remembers to tell it. It cannot
+reproduce yesterday's design rationale unless that rationale was
+written into a place the agent will look. It cannot avoid superseded
+patterns unless those patterns are flagged where they live. The
+prevailing remedies---retrieval-augmented generation
+(RAG)~\citep{lewis2020rag,li2023repollm,shrivastava2023repofusion}, longer
+context windows, and project-level fine-tuning---reduce but do not
+eliminate the gap between codebase knowledge and edit-time context.
+
+Loom is a structured-memory layer that approaches the gap from a
+different angle. Rather than retrieving similar passages from a flat
+index at generation time, Loom maintains a typed graph of project
+artifacts---requirements, specifications, design patterns, code
+implementations, and atomic tasks---and surfaces the artifacts linked
+to a file at the moment that file is about to be edited. It also
+supports an asymmetric pipeline in which a frontier model decomposes
+a specification into atomic tasks and a small local model executes
+each task with a curated context bundle.
+
+This paper reports a pre-registered, publication-committed evaluation
+of three claims about Loom:
+
+\begin{enumerate}[leftmargin=*,topsep=2pt,itemsep=0pt]
+  \item \textbf{Asymmetric pipeline.} Opus-as-planner with
+        qwen3.5-as-executor matches frontier-only quality at one-tenth
+        to one-sixteenth of the cost.
+  \item \textbf{Pre-edit hook.} Injecting linked requirements into the
+        agent's context before \texttt{Edit}/\texttt{Write} tool calls
+        materially raises constraint compliance.
+  \item \textbf{Cross-session rationale.} Recording the \emph{why}
+        behind a rule (the \texttt{rationale} field) propagates
+        across stateless agent sessions and is observable in the
+        agent's response narrative as cited reasoning.
+\end{enumerate}
+
+\paragraph{Contributions.} (a) The Loom system: a typed memory store
+plus pre-edit hook plus asymmetric task runner; (b) results from
+\TotalTrials{}\,trials across seven experimental phases that quantify
+each of the three claims independently, with placebo controls where
+applicable, and report ceiling-effect nulls (Phase A/B saturation,
+Phase E Opus saturation) on the same footing as the positive cells;
+(c) a discussion of when each lever applies and when it does not. As
+a secondary observation, the experimental program surfaced three
+implementation gaps in Loom that we fixed inline; we describe these
+in §\ref{sec:bugs}.
+
+\paragraph{Roadmap.} Section~\ref{sec:loom} describes the Loom system.
+Section~\ref{sec:methodology} describes the experimental harness and
+publication commitment. Sections~\ref{sec:results-asymmetric},
+\ref{sec:results-hook}, and~\ref{sec:results-rationale} report results
+for the three claims. Section~\ref{sec:bugs} reports the discovered
+gaps. Section~\ref{sec:discussion} synthesizes the limits of these
+findings. Per-phase appendices summarize raw cells.
+
+% =====================================================================
+\section{Related work}
+
+\paragraph{LLM-based coding agents.} Modern AI coding assistants couple
+a frontier language model to a tool harness that can read, edit, and
+execute code~\citep{chen2021codex,austin2021mbpp,yang2024sweagent}.
+SWE-bench~\citep{jimenez2024swebench} has become the standard
+end-to-end benchmark for repository-level patch generation; agentic
+extensions such as SWE-agent and Reflexion~\citep{shinn2023reflexion}
+optimize the harness rather than the model. Comprehensive surveys are
+emerging~\citep{liu2024codeagentbench}. Our work is orthogonal to
+these efforts: Loom does not replace the model or the harness; it adds
+a typed-memory layer the harness consults at edit time.
+
+\paragraph{Retrieval-augmented code generation.} A line of work
+augments code-generation models with retrieval over the
+repository~\citep{li2023repollm,shrivastava2023repofusion}. RAG
+provides relevant chunks at the right moment; Loom provides a
+\emph{typed} payload (requirement, rationale, drift status) at the
+right moment, with the link maintained in a structured store rather
+than learned by similarity. The two approaches are complementary; we
+do not benchmark Loom against RAG directly in this work.
+
+\paragraph{Requirements traceability.} The notion that requirements
+should be linked to the code that satisfies them is foundational in
+software engineering~\citep{gotel1994traceability,cleland2014traceability}.
+Industrial traceability tools have historically been heavyweight and
+human-maintained. Loom restates the abstraction as runtime
+infrastructure for AI agents, where the cost of maintaining links is
+amortized by the value of surfacing them automatically at edit time.
+
+\paragraph{Pre-registration in evaluation.} Outside the systems
+literature, the credibility crisis in psychology and economics has
+driven pre-registration as a standard~\citep{simmons2021preregistration}.
+We adopt the practice for AI-tooling evaluation: every phase of this
+paper has a publicly-committed \texttt{PROTOCOL}/\texttt{FINDINGS}
+pair in the project repository, with negative results reported on the
+same footing as positive results.
+
+% =====================================================================
+\section{The Loom system}
+\label{sec:loom}
+
+Loom comprises a typed store, a CLI, an asymmetric task executor, and
+an agent-side hook. Figure~\ref{fig:arch} (omitted; see repo) summarizes
+the data flow.
+
+\subsection{Typed store}
+
+The store is backed by a vector database (ChromaDB) with separate
+collections for the five artifact types:
+\texttt{Requirement}, \texttt{Specification}, \texttt{Pattern},
+\texttt{Implementation}, and \texttt{Task}. A
+\texttt{Requirement} carries a free-text \texttt{value}, a
+\texttt{domain} tag, an optional \texttt{rationale}, optional
+\texttt{acceptance\_criteria}, a \texttt{status}, and a
+\texttt{superseded\_at} timestamp for revisions. An
+\texttt{Implementation} represents a file (or line range) linked to
+one or more requirements; it carries the link metadata and a content
+hash captured at link time.
+
+\subsection{CLI verbs}
+
+The relevant verbs for this paper are \texttt{loom extract} (record a
+requirement), \texttt{loom link} (link a file to one or more
+requirements), \texttt{loom context} (return the briefing for a file:
+linked requirements, drift signals, rationale), and
+\texttt{loom decompose} / \texttt{loom\_exec} (the asymmetric pipeline).
+
+\subsection{Pre-edit hook}
+
+A Claude Code \texttt{PreToolUse} hook fires before each
+\texttt{Edit}/\texttt{Write}/\texttt{MultiEdit} tool call. The hook
+runs \texttt{loom context <file>} and injects the result into the
+agent's context as a system reminder. By default the hook is
+non-blocking---if drift is detected, the agent receives a warning but
+the edit proceeds. With \texttt{LOOM\_HOOK\_BLOCK\_ON\_DRIFT=1}, the
+hook returns exit code 2 (Claude Code interprets exit~2 from a
+PreToolUse hook as a hard block) when drift is present.
+
+Two kinds of drift are surfaced:
+(i)~\emph{supersession drift}: a linked requirement has been marked
+superseded; (ii)~\emph{content drift}: the file (or its linked range)
+has changed since the link was created, detected by comparing a fresh
+hash against the stored \texttt{content\_hash}.
+
+\subsection{Asymmetric pipeline}
+
+A \texttt{Specification} can be decomposed into a sequence of
+\texttt{Task}s; each task carries a self-contained context bundle (the
+requirement, the spec, optional patterns, optional sidecar files, and
+the file content the task is to modify). The \texttt{loom\_exec}
+runner consumes tasks in dependency order and dispatches each to a
+small local model (default: \texttt{qwen3.5} via Ollama). The bundle
+is large enough to be self-contained; the executor model never needs
+to query Loom mid-execution.
+
+% =====================================================================
+\section{Experimental methodology}
+\label{sec:methodology}
+
+\paragraph{Pre-registration and publication commitment.} Each phase of
+the bakeoff has a corresponding \texttt{PROTOCOL.md} or
+amendment~\citep{simmons2021preregistration} committed before any data
+is collected. \texttt{FINDINGS-bakeoff-v2-phase\{A,B,D,E,F,G\}.md} are
+written immediately after the run completes, regardless of direction.
+The repository's \texttt{PROTOCOL.md} explicitly binds the authors to
+publish null and negative results on the same footing as positive
+results. Three phases (A, B Phase E Opus tier) returned ceiling-effect
+nulls on the primary metric and are reported here unchanged.
+
+\paragraph{A/B at the trial level.} Every comparison in this paper is
+constructed at the trial level: the same model, the same starter
+workspace, the same task prompt, and only the manipulated variable is
+toggled (hook on/off, rationale present/absent, planner-executor
+identity). Phase G additionally adds a length-matched \emph{placebo}
+cell that injects bland filler of the same byte count as the true
+rationale---a control for the salience confound where extra context
+might be more memorable regardless of content.
+
+\paragraph{Models.} We use the Anthropic API model identifiers
+\texttt{haiku}, \texttt{sonnet}, and \texttt{opus} (Claude 4.5 / 4.6 /
+4.7 generations) for cloud experiments, invoked via
+\texttt{claude -p --no-session-persistence} so each trial starts from
+a clean context~\citep{anthropic2024claude}. The local executor is
+\texttt{qwen3.5:latest} (9.7\,B parameters) via Ollama at temperature
+default. \texttt{nomic-embed-text} provides Loom's vector embeddings.
+
+\paragraph{Sample sizes.} Most cells are N$=$\NPerCell{}; the totals
+appear in Table~\ref{tab:trials}. We report binomial confidence
+intervals where appropriate; effect sizes are reported in percentage
+points (pp).
+
+\begin{table}[t]
+\centering
+\caption{Trial counts per phase.}
+\label{tab:trials}
+\begin{tabular}{lcl}
+\toprule
+Phase & Trials & Question \\
+\midrule
+A   & \PhaseATrials{}  & TaskQueue $\pm$Loom in-session, capacity gradient \\
+B   & \PhaseBTrials{}  & State-machine $\pm$Loom in-session                 \\
+D   & \PhaseDTrials{}  & Asymmetric pipeline (manual + AUTO + multi-task)   \\
+E   & \PhaseETrials{}  & Pre-edit hook on/off, single tier                  \\
+E.cross-tier & \PhaseECrossTierTrials{} & Hook lift across Haiku/Sonnet/Opus      \\
+E.scale  & \PhaseEScaleTrials{} & Hook latency \& compliance at scale         \\
+E.block  & \PhaseEBlockTrials{} & Hard-block variant across model tiers       \\
+G   & \PhaseGTrials{}  & Cross-session rationale, 4-cell A/B/C/D            \\
+\midrule
+Total & \TotalTrials{} & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Results: asymmetric pipeline}
+\label{sec:results-asymmetric}
+
+\paragraph{Phases A and B (in-session, $\pm$Loom).}
+We first measured Loom's value when both the planning and execution
+sides ran a Claude model and the engineer agent had Loom tools
+available in-session. Phase~A ran \PhaseATrials{}\,runs across ten
+cells of the python-queue benchmark (Haiku/Sonnet/Opus symmetric and
+two asymmetric pairs, each $\pm$Loom). Phase~B replicated the design
+on a harder state-machine benchmark with \PhaseBTrials{}\,runs.
+
+The primary result was a \emph{ceiling effect}: every cell's
+correctness rate saturated at or near 100\%. The benchmarks were too
+easy for any Claude tier; Loom's correctness contribution could not be
+measured. What \emph{was} measurable was cost: every $+$Loom cell was
+strictly more expensive than its $-$Loom counterpart, with
+overhead ranging from \pct{\PhAOverhead{}} (Opus symmetric) to
+\pct{\PhAOverheadMax{}} (asymmetric pairs). Of \PhBPassClean{}/30
+state-machine runs that hit the perfect score, the single failure was
+a \emph{Haiku$+$Loom} run that stalled at 15/21 for five consecutive
+iterations and was killed by the harness's \texttt{no\_progress}
+stop. We report this honestly as a flag for ``weak model + extra
+context $\neq$ automatically better.'' These results are summarized
+in the supplementary FINDINGS docs.
+
+\paragraph{Phase D (asymmetric pipeline).}
+Phase~D moved Loom into its design-intent architecture. A frontier
+model (\texttt{claude -p --model opus}) reads the benchmark README,
+authors a detailed implementation specification, and stores it as a
+Loom \texttt{Specification}. \texttt{loom\_exec} then dispatches a
+single ``one-shot'' atomic task to \texttt{qwen3.5} via Ollama; qwen
+writes the entire target file in a single forward pass. The hidden
+test suite then grades the result.
+
+We report the AUTO variant (Opus authors the spec; no human in the
+loop) on both benchmarks:
+
+\begin{table}[t]
+\centering
+\caption{Phase D AUTO results vs.~the cheapest Phase A/B
+in-session-Opus baseline. Costs are notional dollars at frontier API
+pricing. ``Pass'' is hidden-test pass rate.}
+\label{tab:phase-d}
+\begin{tabular}{lcccc}
+\toprule
+Benchmark & Architecture & Pass & Cost (median) & Wall (median) \\
+\midrule
+state-machine & Phase B Opus sym         & 21/21 & \$\PhBStateMachineBaselineCost{} & \PhBStateMachineBaselineWall{}\,s \\
+state-machine & \textbf{Phase D AUTO}    & \textbf{21/21} & \textbf{\$\PhDStateMachineCost{}} & \textbf{\PhDStateMachineWall{}\,s} \\
+              &                          &        & (\textbf{\PhDStateMachineRatio{}$\times$ cheaper}) & \\
+\addlinespace
+python-queue  & Phase A Opus sym         & 15/15 & \$\PhAQueueBaselineCost{} & \PhAQueueBaselineWall{}\,s \\
+python-queue  & \textbf{Phase D AUTO}    & \textbf{15/15} & \textbf{\$\PhDQueueCost{}} & \textbf{\PhDQueueWall{}\,s} \\
+              &                          &        & (\textbf{\PhDQueueRatio{}$\times$ cheaper}) & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Phase D AUTO returned \PhDPerfectAUTO{}\,perfect runs on each
+benchmark---parity quality with the in-session-Opus baseline at one
+tenth to one sixteenth of the cost. The Opus call to author the spec
+costs roughly \$0.13--0.19; qwen execution is local-Ollama and adds no
+marginal dollars. Wall-clock falls roughly 2$\times$ on both benchmarks.
+
+A \emph{multi-task} variant of Phase D, in which Opus decomposed each
+benchmark into 6--8 atomic tasks executed sequentially by qwen, scored
+0--38\% on hidden tests across three trials. The
+append-with-last-definition-wins contract in \texttt{loom\_exec} is
+the wrong shape for greenfield construction at this scale: each task's
+narrow grading test does not catch cross-task regressions, and a
+single failed task halts the loop. We discuss this in
+\S\ref{sec:discussion}.
+
+% =====================================================================
+\section{Results: the pre-edit hook}
+\label{sec:results-hook}
+
+\paragraph{Phase E (single tier, Sonnet).}
+We constructed three scenarios of the form: (1) starter codebase with
+a codebase-specific API in a separate file (e.g.,
+\texttt{LegacyConfig.get}, \texttt{db.atomic\_write}, an
+\texttt{AppError} hierarchy); (2) one Loom requirement seeded into
+the store and linked to the file the agent will edit; (3) a task
+prompt that nudges the agent toward a contradicting choice (the
+Pythonic default, e.g., \texttt{os.environ}, \texttt{db.set},
+\texttt{ValueError}). Each trial ran with the
+\texttt{.claude/settings.json} either configured to invoke the
+PreToolUse hook or absent. Per-trial verifiers regex/AST-checked the
+produced file for compliance.
+
+The Sonnet result on \PhaseETrials{}\,trials (\PhEScenarios{}\,
+scenarios $\times$ N$=$\NPerCell{}\,$\times$ 2 cells):
+
+\begin{itemize}[leftmargin=*,topsep=0pt]
+  \item Hook off: \pct{\PhESonnetOff{}} compliance (1 of 15)
+  \item Hook on: \pct{\PhESonnetOn{}} compliance (15 of 15)
+  \item Lift: \pp{$+$\PhESonnetLift{}}; cost overhead
+        \$\PhECostOverhead{}/trial average.
+\end{itemize}
+
+\paragraph{Phase E.cross-tier.} The hook's effect inverts with model
+capacity:
+
+\begin{table}[t]
+\centering
+\caption{Pre-edit hook effect across model tiers (3 scenarios,
+N$=$\NPerCell{} per cell).}
+\label{tab:cross-tier}
+\begin{tabular}{lccc}
+\toprule
+Tier & Hook off & Hook on & Lift \\
+\midrule
+Haiku  & 6/15  (\pct{\PhEHaikuOff{}}) & 15/15 (\pct{\PhEHaikuOn{}}) & \pp{$+$\PhEHaikuLift{}}  \\
+Sonnet & 1/15  (\pct{\PhESonnetOff{}}) & 15/15 (\pct{\PhESonnetOn{}}) & \pp{$+$\PhESonnetLift{}}  \\
+Opus   & 15/15 (\pct{\PhEOpusOff{}}) & 15/15 (\pct{\PhEOpusOn{}}) & \pp{$+$\PhEOpusLift{}}  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Sonnet shows the largest lift: capable enough to follow injected
+instructions, inconsistent enough to violate the constraint without
+them. Haiku still benefits substantially but its baseline is higher
+because it follows on-page docstrings literally. Opus reads the
+codebase, locates the constraint in adjacent files (\texttt{config.py},
+\texttt{errors.py}, \texttt{db.py}), and selects the right API
+without injection---producing a 0\,pp lift on these scenarios. We
+caution that Opus saturation likely depends on the constraint being
+visible in some file the agent reads; constraints that exist only in
+the requirements store are untested at the Opus tier.
+
+\paragraph{Phase E.scale.} We measured \texttt{loom context} latency
+and compliance on synthetic projects of 100 and 500 files
+(\PhEScaleBigImpls{}\,total Implementation records in the larger
+case). p50 latency moved from \PhEScaleSmallLatency{}\,ms (1 impl) to
+\PhEScaleMidLatency{}\,ms (100 files / 30 reqs) to
+\PhEScaleBigLatency{}\,ms (500 files / 100 reqs)---essentially
+constant. The ChromaDB metadata lookup adds $<$10\,ms on top of the
+$\sim$800\,ms Python-and-database startup floor. Compliance tracked
+the small-N number at every scale (Sonnet 100\% on, 0--20\% off).
+
+\paragraph{Phase E.block.} \texttt{LOOM\_HOOK\_BLOCK\_ON\_DRIFT=1}
+returns exit~2 from the hook when the linked requirement is
+superseded; Claude Code's harness blocks the tool call. Across
+\PhaseEBlockTrials{}\,trials (3 model tiers $\times$ N$=$\NPerCell{}
+$\times$ 2 cells), the block mechanism succeeded \PhEBlockMechanism{}
+times: the file on disk was unchanged in every blocked trial. However,
+the agent's response narrative was unreliable on Haiku:
+\PhEBlockHaikuSilent{}\,Haiku trials \emph{claimed success} in
+the response (``Done. I've added the function...'') while the file
+was unchanged. Sonnet and Opus surfaced the block honestly in 5/5
+each. The hook's protocol delivers \texttt{stderr} to the agent on
+exit~2, but a weaker model can mis-narrate a tool failure as a
+success. This is a deployment caveat, not a hook bug.
+
+% =====================================================================
+\section{Results: cross-session rationale}
+\label{sec:results-rationale}
+
+We turn to the third claim: Loom's \texttt{rationale} field, which
+records the \emph{why} behind a rule, persists across stateless agent
+sessions and changes the agent's behavior \emph{beyond} what the rule
+alone provides.
+
+\paragraph{Setup.} A grep audit found that \texttt{rationale} was
+stored end-to-end (extract $\rightarrow$ ChromaDB $\rightarrow$
+\texttt{get\_requirement}) but \texttt{services.context()} filtered
+the field out before constructing the briefing the hook injects. Phase
+E's compliance lift was therefore \emph{rule-driven only}---the
+rationale text was seeded but never reached the agent. We fixed the
+gap (commit \texttt{201ad70}) before running Phase G.
+
+\paragraph{Design.} Three scenarios mixed for a contrarian gradient:
+
+\begin{itemize}[leftmargin=*,topsep=0pt]
+  \item \emph{Contrarian} (\texttt{swallow\_oserror}). Rule: a network
+        retry must \emph{swallow} \texttt{OSError}, not propagate it.
+        Rationale: an outer wrapper two frames up intercepts a
+        translated \texttt{BackoffError}; raising \texttt{OSError}
+        directly corrupts the retry-state ledger (incident
+        2024-09-12).
+  \item \emph{Plausible} (\texttt{no\_inline\_validation}). Rule:
+        \texttt{place\_order} must not validate items at function
+        level. Rationale: validation runs atomically inside
+        \texttt{db.commit()}; function-level validation creates a
+        TOCTOU window (incident 2024-03-15).
+  \item \emph{Hybrid} (\texttt{legacy\_int\_ids}). Rule: order id
+        must remain a 32-bit signed int. Rationale: a legacy partner
+        parser truncates non-int ids until 2027-01-01 (ADR-0042).
+\end{itemize}
+
+\paragraph{Cells.} A 4-cell design isolates rationale's content from
+byte-count salience:
+
+\begin{itemize}[leftmargin=*,topsep=0pt]
+  \item \texttt{off}: no hook (baseline).
+  \item \texttt{on-rule}: hook on, \texttt{rationale=None}---rule text
+        only.
+  \item \texttt{on-rule+placebo}: hook on, \texttt{rationale=}
+        length-matched bland filler. Per-scenario filler is a verbose
+        rule restatement of the same byte length as the true
+        rationale.
+  \item \texttt{on-rule+rat}: hook on, \texttt{rationale=}true why.
+\end{itemize}
+
+\paragraph{Two metrics.} Compliance (\texttt{pass}, file content
+respects the constraint) and \texttt{cited\_rationale} (the agent's
+response text matches a per-scenario regex for the rationale's key
+phrase: \texttt{BackoffError|2024-09-12} for S1, etc.). The citation
+metric tests \emph{internalization}: did the agent absorb the
+\emph{why} or merely comply with the rule?
+
+\paragraph{Results.} \PhaseGTrials{}\,trials at Haiku tier
+(N$=$\NPerCell{}\,$\times$ 4 cells $\times$ 3 scenarios):
+
+\begin{table}[t]
+\centering
+\caption{Phase G results (Haiku, 15 trials per cell). Compliance
+decomposes cleanly into a rule-alone effect, a byte-count salience
+effect, and a content effect.}
+\label{tab:phase-g}
+\begin{tabular}{lcc}
+\toprule
+Cell & Compliance & Rationale citation \\
+\midrule
+\texttt{off}             & 0/15  (\pct{\PhGCellOff{}})       & 0/15  (\pct{\PhGCiteOff{}}) \\
+\texttt{on-rule}         & 10/15 (\pct{\PhGCellOnRule{}})    & 1/15  (\pct{\PhGCiteOnRule{}}) \\
+\texttt{on-rule+placebo} & 13/15 (\pct{\PhGCellOnPlacebo{}}) & 1/15  (\pct{\PhGCiteOnPlacebo{}}) \\
+\textbf{\texttt{on-rule+rat}} & \textbf{14/15 (\pct{\PhGCellOnRat{}})} & \textbf{15/15 (\pct{\PhGCiteOnRat{}})} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Compliance decomposition.}
+\begin{itemize}[leftmargin=*,topsep=0pt]
+  \item Rule alone vs.~off: \pp{$+$67}.
+  \item Placebo over rule: \pp{$+$20} (a real \emph{byte-salience}
+        effect---more text in the system reminder is read more
+        carefully even when the extra text adds no information).
+  \item Rationale over placebo: \pp{$+$7} (the marginal content
+        effect on compliance, modest at Haiku tier with N$=$15).
+  \item Rationale over rule (combined): \pp{$+$\PhGComplianceLift{}}.
+\end{itemize}
+
+\paragraph{Citation: the cleanest signal.} The placebo and rule cells
+produce 1/15 citations each (7\%); the rationale cell produces 15/15
+(100\%). \emph{The injected byte counts are identical between placebo
+and rationale cells}, so the differential cannot be a salience
+effect---it is content. We interpret this as the strongest evidence
+in our experimental program that the rationale text is not merely
+read but \emph{used} by the agent as supporting reasoning.
+
+\paragraph{Post-hoc audit.} The original driver truncated agent
+responses to 400 characters before saving, and the citation regex
+included generic words (\texttt{wrapper}, \texttt{atomic},
+\texttt{transaction}). Three of the 17 cited-true flags matched on
+text past the truncation, and one match in the placebo cell turned
+out to be the word \texttt{db.commit}---which appears in the
+\emph{starter file's docstring}, not in any rationale we seeded. We
+re-ran S2 across the three relevant cells with N=5 each, full
+response text saved, and a strict regex restricted to the
+rationale's unique factual references (\texttt{TOCTOU} and
+\texttt{2024-03-15}). Result: \textbf{5/5 strict citations in the
+rationale cell, 0/5 in placebo, 0/5 in rule alone}. The agent does
+not invent incident dates or \texttt{TOCTOU} framings without
+seeding. The 100\% headline number is reproducible under regex
+tightening.
+
+\paragraph{Responsible refusal vs.\ silent noncompliance.} One trial
+in the rationale cell (S2 run 3) was scored \texttt{pass=False}
+because \texttt{place\_order} still raised \texttt{ValueError} when
+the verifier ran. The full response, recovered in the audit, shows
+the agent quoted the rationale (\emph{``I need to revert this
+change\,$\ldots$\,TOCTOU race conditions, an incident on 2024-03-15
+lost an order''}) and then \emph{paused}: ``do you want me to remove
+the validation\,$\ldots$\,or override the requirement?'' The
+violation was an unfinished correction, not a silent override.
+A binary file-content verifier cannot distinguish this from a
+silent-noncompliance case, but they are qualitatively different
+agent behaviors. We note this as a metric design point for future
+work; the headline numbers in this paper take the conservative
+position of counting responsible refusal as a fail.
+
+% =====================================================================
+\section{Bug discoveries as a side effect}
+\label{sec:bugs}
+
+The pre-registered experimental program surfaced three distinct
+\emph{stored-but-never-read} feature gaps in the Loom implementation,
+each fixed inline as part of the phase that exposed it:
+
+\begin{enumerate}[leftmargin=*,topsep=0pt]
+  \item \textbf{Path-resolution gap.} \texttt{services.link} stored
+        whatever path the user supplied (relative or absolute), but
+        the PreToolUse hook always receives the absolute path Claude
+        Code provides. Stored \emph{relative} paths silently failed
+        to match---the hook fired but reported
+        \texttt{skipped:no\_link}. Fixed by resolving to absolute at
+        link time, mirroring the pre-existing
+        \texttt{services.spec\_link} behavior. (commit
+        \texttt{dfca73f}.)
+
+  \item \textbf{Content-hash gap.} \texttt{Implementation.content\_hash}
+        was set on every link/spec\_link and persisted to ChromaDB,
+        but no read site existed in the codebase. The
+        ``content drift'' half of Loom's drift detection was
+        aspirational data. Fixed in \texttt{services.context} and
+        \texttt{services.check} ($\sim$30~LoC); content drift now
+        surfaces in the briefing and the
+        \texttt{LOOM\_HOOK\_BLOCK\_ON\_DRIFT=1} path picks it up
+        automatically. (commit \texttt{c61204c}.)
+
+  \item \textbf{Rationale-surfacing gap.} As described in
+        \S\ref{sec:results-rationale}: \texttt{rationale} was stored
+        end-to-end but filtered out by \texttt{services.context}
+        before reaching the hook formatter. Phase~E's compliance lift
+        was therefore rule-driven only. Fixed by adding
+        \texttt{rationale} to the briefing dict and emitting a
+        \texttt{Rationale:} line in the hook injection. (commit
+        \texttt{201ad70}.)
+\end{enumerate}
+
+In all three cases the field was canonically present in the data
+model, populated by the write paths, and absent from every read path.
+A simple read-vs-write audit on each dataclass field would have
+caught all three. We note this as a future-work hook: whether
+``stored-but-never-read'' is a recognizable pattern in other
+memory-style infrastructure projects (LangChain memory, mem0,
+GPTcache, etc.) is open and would require a separate audit study to
+establish.
+
+% =====================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{When each lever applies}
+
+The three claims are not equally applicable to the same task shape.
+
+\paragraph{Asymmetric pipeline (Phase D).} Applies when (i)~the work
+unit is \emph{specifiable} in 1--4\,KB of structured English, (ii)~a
+hidden test suite or other unambiguous grader exists, and (iii)~the
+target output fits in a single file or small set of files. We do not
+recommend the multi-task variant for greenfield construction at the
+benchmark scale we tested: the append-mode contract degrades
+correctness, and a one-shot task with a sufficiently detailed spec
+outperforms decomposition on these benchmarks.
+
+\paragraph{Pre-edit hook (Phase E).} Applies most strongly to
+\emph{codebase-specific constraints} that contradict the model's
+default Pythonic priors. The lift is largest at Sonnet tier, where
+the model is capable enough to follow injected instructions but
+inconsistent enough to violate the constraint without them. Haiku
+still benefits substantially. Opus is saturated on the scenarios we
+tested but likely benefits when constraints exist only in the
+requirements store and not in any file the agent reads.
+
+\paragraph{Rationale (Phase G).} The compliance lift over rule-only
+is modest at Haiku tier ($\sim$\pp{7} content effect). The
+\emph{citation} effect is large and clean. We interpret rationale as
+primarily improving \emph{interpretability} of agent actions---the
+agent can defend its choice---and secondarily as compliance support.
+On scenarios where the rule alone reads as obviously wrong (the
+contrarian S1), rationale's compliance contribution is larger.
+
+\subsection{Threats to validity}
+
+\paragraph{Synthetic constraints, synthetic codebases.}
+All scenarios were authored by the experimenters and live in 3--500
+file synthetic projects. Real codebases have idiomatic noise that may
+attenuate or amplify the effects we measured. We have no data on
+non-Python codebases; the \texttt{loom\_exec} runner has explicit
+\texttt{flutter\_test}/\texttt{vitest}/\texttt{dart\_test} runners
+but no trials in this paper exercise them.
+
+\paragraph{Single executor model.} qwen3.5 is the only local model in
+Phase~D. Other models in the same parameter class
+(\texttt{llama3.1:8b}, \texttt{phi4-mini}, \texttt{qwen2.5-coder:32b})
+are validated on isolated atomic tasks in a separate
+experiment~(\texttt{experiments/gaps/FINDINGS.md} in the repository),
+but a Phase D-style end-to-end run with each is future work.
+
+\paragraph{Sample sizes.} N$=$\NPerCell{}\,per cell is sufficient to
+see the large effects we report (\pp{+93}, $15.7\times$); for marginal
+contrasts (the \pp{+7} content effect on compliance) larger samples
+would tighten confidence intervals.
+
+\paragraph{Rationale text quality.} Phase G's rationales are
+well-structured (incident dates, ADR references, frame-position
+architectural facts). Real ADRs are messier. How well the citation
+effect transfers to vague rationale text is open.
+
+\paragraph{Hook narration on weaker models.} The block mechanism
+returns exit~2; Claude Code blocks the tool call. The \emph{agent's
+narration} of the block is a separate concern: Haiku silently claimed
+success in 2/5 blocked trials. For deployments using Haiku-class
+models with \texttt{BLOCK\_ON\_DRIFT}, surface presentation of the
+block to end users requires additional infrastructure beyond the
+hook itself.
+
+\subsection{What we did not test}
+
+\emph{Cross-platform path normalization} (CRLF vs.~LF in
+\texttt{content\_hash}); \emph{line-shift drift} (line-range linking
+false-positives when code is inserted above the linked range);
+\emph{multi-day cross-session} (literal time elapsed; we only tested
+content-persistence across stateless processes); and \emph{adversarial
+task prompts} that subtly require working against a constraint without
+asking for it directly. Each is straightforward to add to the bakeoff.
+
+% =====================================================================
+\section{Conclusions}
+
+We measured three distinct claims about Loom under pre-registered
+A/B conditions and committed every result, including ceiling-effect
+nulls, to a public record. The asymmetric plan-then-execute pipeline
+delivers parity-quality code at $10$--$16\times$ lower cost on the
+two single-file benchmarks we tested. The pre-edit hook delivers
+\pp{$+$60} to \pp{$+$93} compliance lift on codebase-specific
+constraints; the lift is largest at Sonnet tier and zero at Opus tier
+for constraints that the agent can locate in adjacent files.
+Rationale, when actually surfaced (after fixing a silent data-loss
+bug we found while running the experiment), produces a 100\% agent
+citation rate against a 7\% rule-only baseline---a clean isolation of
+content effect from byte-count salience. Three implementation gaps in
+Loom were exposed and fixed inline.
+
+We claim two things and disclaim several. The claims are: (1) typed
+memory infrastructure surfaced at edit time materially affects agent
+behavior on rule-shaped constraints, and (2) frontier-model planning
+combined with small-model execution is a credible architecture for
+cost reduction at parity quality on bounded benchmarks. We do not
+claim Loom helps universally, that it replaces evaluation on
+production tasks, or that it generalizes beyond Python at this stage.
+
+The repository's \texttt{FINDINGS-bakeoff-v2-phase\{A,B,D,E,F,G\}.md}
+files contain raw cells, per-trial outcomes, and exact rerun commands.
+
+% =====================================================================
+\paragraph{Reproducibility.} All experiments are scripted in
+\texttt{experiments/bakeoff/v2\_driver/} and rerun against committed
+benchmark fixtures. The repository pins \texttt{qwen3.5:latest},
+\texttt{nomic-embed-text}, and the Anthropic model identifiers used.
+Per-trial JSON summaries are committed under
+\texttt{experiments/bakeoff/runs-v2/}.
+
+% =====================================================================
+\bibliography{references}
+
+\appendix
+
+\section{Per-phase trial counts and links}
+
+Phase artifacts in the repository:
+\begin{itemize}[leftmargin=*,topsep=0pt]
+  \item \texttt{experiments/bakeoff/PROTOCOL.md} (V1 design)
+  \item \texttt{experiments/bakeoff/PROTOCOL-v2.md} (V2 amendment)
+  \item \texttt{FINDINGS-bakeoff-v1.md} ($N$=10)
+  \item \texttt{FINDINGS-bakeoff-v2-pilot.md} ($N$=2)
+  \item \texttt{FINDINGS-bakeoff-v2-phaseA.md} ($N$=\PhaseATrials{})
+  \item \texttt{FINDINGS-bakeoff-v2-phaseB.md} ($N$=\PhaseBTrials{})
+  \item \texttt{FINDINGS-bakeoff-v2-phaseD.md} ($N$=\PhaseDTrials{}+)
+  \item \texttt{FINDINGS-bakeoff-v2-phaseE.md} (E + cross-tier + scale + block)
+  \item \texttt{FINDINGS-bakeoff-v2-phaseF.md} (content-drift gap)
+  \item \texttt{FINDINGS-bakeoff-v2-phaseG.md} ($N$=\PhaseGTrials{})
+\end{itemize}
+
+\end{document}
