@@ -2826,6 +2826,7 @@ def task_build_prompt(
     runner: "Any | None" = None,
     available_deps: str | None = None,
     retry_context: str | None = None,
+    blueprint: str | None = None,
 ) -> str:
     """Assemble the executor prompt on demand from current store state.
 
@@ -3001,6 +3002,26 @@ def task_build_prompt(
         )
     parts.append(contract)
 
+    # Tier 3 — validated blueprint binding. When the executor ran a
+    # blueprint pass and it passed structural validation, we splice the
+    # skeleton into the body prompt and tell the model the signatures
+    # are fixed. This eliminates a class of design-level failures
+    # (wrong abstraction, invented generic, missing default) that
+    # compile-error feedback can't repair.
+    if blueprint:
+        parts.append("")
+        parts.append("## Validated blueprint — your signatures are FIXED")
+        parts.append(
+            "The skeleton below has been generated and structurally\n"
+            "validated. You MUST implement these EXACT signatures.\n"
+            "Do not rename, add, or remove public symbols.\n"
+            "Your job is to fill in the bodies."
+        )
+        parts.append("")
+        parts.append("```")
+        parts.append(blueprint.rstrip())
+        parts.append("```")
+
     # Phase-C Tier 1 #1: retry-with-error-feedback context. When a previous
     # attempt failed grading, the caller assembles a retry_context with the
     # prior output + the test/compile error, and we splice it in here. This
@@ -3012,6 +3033,164 @@ def task_build_prompt(
         parts.append(retry_context)
 
     return "\n".join(parts)
+
+
+# ==================== Contract Amendments ====================
+#
+# The "negotiated contract" loop (Tier 3): Opus emits a per-file
+# `dart-contract` (or equivalent) block that pins the public API shape;
+# qwen body passes use the contract as a hard binding. When a body pass
+# surfaces a symbol that the contract didn't declare (failure tail
+# shape "No named parameter with the name 'sku'"), an amendment pass
+# asks Opus for an additive revision; the amended contract is recorded
+# as an immutable event and the spec's current per-file contract is
+# updated. Traceability lives in store.contract_amendments so
+# downstream measurement can ask "which files most often need
+# amendment, and what symbols does Opus most often miss".
+
+
+def spec_set_contract(
+    store: LoomStore,
+    spec_id: str,
+    file_path: str,
+    contract: str,
+) -> dict[str, Any]:
+    """Set or replace the contract block for one file under a spec.
+
+    Returns: {spec_id, file_path, contract_chars, files_with_contracts}.
+    Raises LookupError if the spec is missing.
+    """
+    spec = store.get_specification(spec_id)
+    if spec is None:
+        raise LookupError(f"spec not found: {spec_id}")
+    contracts = spec.get_contracts()
+    contracts[file_path] = contract
+    spec.set_contracts(contracts)
+    # Re-embed to keep ChromaDB happy. We reuse the stored embedding
+    # rather than recompute since description didn't change.
+    result = store.specifications.get(ids=[spec_id], include=["embeddings"])
+    emb = (result["embeddings"][0] if result["embeddings"] is not None
+           and len(result["embeddings"]) > 0 else [0.0] * 768)
+    store.add_specification(spec, emb)
+    return {
+        "spec_id": spec_id,
+        "file_path": file_path,
+        "contract_chars": len(contract),
+        "files_with_contracts": len(contracts),
+    }
+
+
+def spec_get_contract(
+    store: LoomStore,
+    spec_id: str,
+    file_path: str,
+) -> str | None:
+    """Return the current contract for `file_path` under `spec_id`, or None."""
+    spec = store.get_specification(spec_id)
+    if spec is None:
+        return None
+    contracts = spec.get_contracts()
+    return contracts.get(file_path)
+
+
+def amendment_record(
+    store: LoomStore,
+    *,
+    spec_id: str,
+    file_path: str,
+    task_id: str,
+    original_contract: str,
+    amended_contract: str,
+    failure_tail: str,
+    missing_symbols: list[str],
+    amender_model: str,
+    opus_cost_usd: float = 0.0,
+    opus_duration_ms: int = 0,
+) -> dict[str, Any]:
+    """Append an amendment event to the store.
+
+    The event is immutable in spirit; amendment_mark_recovered() updates
+    only the `recovered` and `recovery_attempts` fields after the body
+    retry settles. Returns: {amendment_id, spec_id, file_path}.
+    """
+    from store import ContractAmendment, generate_amendment_id  # type: ignore
+    from datetime import datetime, timezone
+    amendment = ContractAmendment(
+        id=generate_amendment_id(),
+        spec_id=spec_id,
+        file_path=file_path,
+        task_id=task_id,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        original_contract=original_contract,
+        amended_contract=amended_contract,
+        failure_tail=failure_tail[-2000:],
+        missing_symbols=list(missing_symbols),
+        amender_model=amender_model,
+        opus_cost_usd=opus_cost_usd,
+        opus_duration_ms=opus_duration_ms,
+        recovered=False,
+        recovery_attempts=0,
+        project=store.project,
+    )
+    embedding = get_embedding(amendment.failure_tail) or [0.0] * 768
+    store.add_amendment(amendment, embedding)
+    return {
+        "amendment_id": amendment.id,
+        "spec_id": spec_id,
+        "file_path": file_path,
+        "missing_symbols": amendment.missing_symbols,
+    }
+
+
+def amendment_mark_recovered(
+    store: LoomStore,
+    amendment_id: str,
+    *,
+    recovered: bool,
+    recovery_attempts: int,
+) -> dict[str, Any] | None:
+    """Patch the outcome on an existing amendment."""
+    updated = store.update_amendment(amendment_id, {
+        "recovered": recovered,
+        "recovery_attempts": recovery_attempts,
+    })
+    if updated is None:
+        return None
+    return {
+        "amendment_id": amendment_id,
+        "recovered": updated.recovered,
+        "recovery_attempts": updated.recovery_attempts,
+    }
+
+
+def amendment_list(
+    store: LoomStore,
+    spec_id: str | None = None,
+    file_path: str | None = None,
+    recovered: bool | None = None,
+) -> list[dict[str, Any]]:
+    """List amendments with optional filters. Plain-dict output for CLI/JSON."""
+    rows = store.list_amendments(
+        spec_id=spec_id, file_path=file_path, recovered=recovered)
+    return [
+        {
+            "amendment_id": a.id,
+            "spec_id": a.spec_id,
+            "file_path": a.file_path,
+            "task_id": a.task_id,
+            "timestamp": a.timestamp,
+            "missing_symbols": a.missing_symbols,
+            "amender_model": a.amender_model,
+            "opus_cost_usd": a.opus_cost_usd,
+            "opus_duration_ms": a.opus_duration_ms,
+            "recovered": a.recovered,
+            "recovery_attempts": a.recovery_attempts,
+            "original_chars": len(a.original_contract),
+            "amended_chars": len(a.amended_contract),
+            "failure_tail": a.failure_tail,
+        }
+        for a in rows
+    ]
 
 
 # ==================== Decomposer ====================

@@ -199,6 +199,275 @@ def detect_dependencies(target_dir: Path) -> str:
     return "\n".join(sections)
 
 
+# ============================================================
+# Negotiated-contract loop
+# ============================================================
+#
+# When LOOM_EXEC_CONTRACT=1, loom_exec loads Opus's per-file contract
+# from the spec store and uses it as the body-pass binding (replacing
+# the qwen blueprint pass entirely — Opus has the full spec context,
+# qwen doesn't, so qwen-side blueprint generation just reproduces the
+# same design errors). If a body pass surfaces a missing-symbol error
+# that the contract didn't declare, we open the persisted Opus session
+# and ask Opus for an amended contract block — additive over the
+# original — then retry the body once with the new contract.
+
+ARCHITECT_FAILURE_PATTERNS = [
+    r"No named parameter with the name '(\w+)'",
+    r"The (?:getter|setter|method) '(\w+)' isn't defined",
+    r"The class '\w+' has no constructor named '(\w+)'",
+    r"Couldn't find constructor '(\w+)'",
+    r"Undefined name '(\w+)'",
+    r"isn't a type that can be thrown",
+    r"Required named parameter '(\w+)' must be provided",
+    r"Method '(\w+)' isn't defined for the (?:class|type)",
+]
+
+
+def classify_failure(failure_tail: str) -> tuple[str, list[str]]:
+    """Return (failure_class, missing_symbols).
+
+    failure_class:
+        "architect"   — failure tail names a symbol the contract didn't
+                         declare; ask Opus for an amendment.
+        "implementer" — anything else; retry or escalate to a bigger
+                         local model.
+
+    missing_symbols is the list of names captured from the failure tail
+    (deduplicated, in first-seen order). Empty for implementer-class.
+    """
+    seen: list[str] = []
+    for pattern in ARCHITECT_FAILURE_PATTERNS:
+        for m in re.finditer(pattern, failure_tail):
+            for g in m.groups():
+                if g and g not in seen:
+                    seen.append(g)
+    if seen:
+        return "architect", seen
+    return "implementer", []
+
+
+def load_contract_from_store(
+    store: "LoomStore", parent_spec_id: str, target_file: str,
+) -> str | None:
+    """Pull the dart-contract block for `target_file` from spec store.
+
+    Returns None if no contract has been recorded — the body pass falls
+    through to the unconstrained Tier 2 flow.
+    """
+    try:
+        return services.spec_get_contract(store, parent_spec_id, target_file)
+    except Exception:
+        return None
+
+
+def is_additive_amendment(original: str, amended: str, fence: str) -> tuple[bool, str]:
+    """Cheap check that an amended contract is additive over the original.
+
+    The contract may add fields/params/methods but not rename or
+    remove. We verify by ensuring every "word-like identifier" in the
+    original (filtered to names of length >= 3) still appears in the
+    amended block. Imperfect, but catches the common case where qwen-
+    in-the-loop or even Opus accidentally renames a class.
+    """
+    import re as _re
+    if not original.strip():
+        return True, "no original to compare"
+    ident_re = _re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
+    common_keywords = {
+        "class", "extends", "implements", "with", "final", "const",
+        "void", "int", "double", "String", "bool", "List", "Map",
+        "Set", "required", "this", "super", "throw", "return", "if",
+        "else", "for", "while", "true", "false", "null", "import",
+        "export", "library", "as", "show", "hide", "abstract", "static",
+        "factory", "get", "set", "operator", "enum", "switch", "case",
+        "break", "continue", "try", "catch", "finally", "rethrow",
+        "in", "of", "is", "new", "var", "dynamic", "Object", "DateTime",
+        "UnimplementedError", "Future", "Stream", "Exception",
+    }
+    original_idents = {
+        m.group(0) for m in ident_re.finditer(original)
+        if m.group(0) not in common_keywords
+    }
+    missing = [name for name in original_idents
+               if not _re.search(rf"\b{_re.escape(name)}\b", amended)]
+    if missing:
+        return False, f"amended dropped: {', '.join(missing[:8])}"
+    return True, "additive"
+
+
+def build_amendment_user_message(
+    target_file: str,
+    original_contract: str,
+    failure_tail: str,
+    missing_symbols: list[str],
+    gating_test: str,
+) -> str:
+    """Compose the follow-up turn we send Opus on the amendment session."""
+    return (
+        f"The executor body pass for `{target_file}` failed against the "
+        f"current contract. Symbols the gating test references but the "
+        f"contract did not declare:\n"
+        f"  {', '.join(missing_symbols) or '(see failure tail)'}\n\n"
+        f"Failure tail (last 2 KB):\n"
+        f"```\n{failure_tail[-2000:]}\n```\n\n"
+        f"Gating test (excerpt):\n"
+        f"```dart\n{gating_test[:1500]}\n```\n\n"
+        f"Current contract for `{target_file}`:\n"
+        f"```dart-contract\n{original_contract}\n```\n\n"
+        f"Emit an AMENDED contract for `{target_file}` ONLY. The amendment\n"
+        f"must be ADDITIVE over the original — keep every existing class,\n"
+        f"field, parameter, and method; you may add new ones. Do NOT\n"
+        f"rename or remove anything.\n\n"
+        f"Reply with ONE ```dart-contract``` fenced block containing the\n"
+        f"complete amended contract. Nothing else."
+    )
+
+
+def extract_amended_contract(opus_text: str) -> str | None:
+    """Pull the dart-contract block from an Opus amendment reply."""
+    m = re.search(r"```dart-contract\s*\n(.*?)\n```", opus_text, re.DOTALL)
+    return m.group(1).rstrip() if m else None
+
+
+def build_blueprint_prompt(
+    base_prompt: str,
+    runner: "runners.Runner",
+    target_file: str,
+) -> str:
+    """Tier 3 — blueprint pass. Asks the model for a SKELETON-only file:
+    full public API shape, no method bodies. The blueprint is then
+    validated structurally (syntax/typecheck) before the body pass.
+
+    Failures we saw with qwen3.5 in Phase C were design-level (wrong
+    abstraction, invented generic, missing default) — not bugs that
+    compile-error feedback could repair. Forcing the model to commit to
+    a validatable interface FIRST catches those before bodies bake in.
+    """
+    if runner.fence == "dart":
+        body_stub = "throw UnimplementedError();"
+        comment = "//"
+        ctor_rule = (
+            "For Dart constructors that use `this.x` parameter init lists\n"
+            "(including `const` constructors), end with `;` and NO body —\n"
+            "do NOT add `throw UnimplementedError();` inside a constructor.\n"
+            "Const-ness must be preserved: the gating tests may instantiate\n"
+            "value types as `const Foo(...)`.\n"
+        )
+    elif runner.fence in ("c++", "cpp"):
+        body_stub = "/* unimplemented */"
+        comment = "//"
+        ctor_rule = ""
+    elif runner.fence in ("typescript", "javascript"):
+        body_stub = "throw new Error('unimplemented');"
+        comment = "//"
+        ctor_rule = (
+            "Constructors with field assignments only need their normal body\n"
+            "shape — do not throw inside; the body pass will preserve it.\n"
+        )
+    else:
+        body_stub = "raise NotImplementedError"
+        comment = "#"
+        ctor_rule = (
+            "`__init__` should perform field assignments (e.g. `self.x = x`)\n"
+            "rather than throwing — these are not 'method bodies' for stub\n"
+            "purposes.\n"
+        )
+
+    return base_prompt + (
+        f"\n\n## BLUEPRINT PASS — skeleton only\n\n"
+        f"This is the FIRST of two passes. Right now, output a SKELETON of\n"
+        f"`{target_file}` only — every public class, function, type, error,\n"
+        f"and constant the spec requires, with EXACT signatures, but with\n"
+        f"unimplemented method bodies (`{body_stub}`).\n\n"
+        f"Rules for the blueprint:\n"
+        f"  - Every public symbol the spec mentions MUST appear with the\n"
+        f"    exact name and parameter shape. The body pass is bound to\n"
+        f"    these signatures.\n"
+        f"  - Use ONLY the dependencies listed above. No new imports beyond\n"
+        f"    what the spec needs.\n"
+        f"  - Skeleton MUST compile / typecheck cleanly. We will validate\n"
+        f"    it before invoking the body pass.\n"
+        f"  - {ctor_rule}"
+        f"  - One-line {comment} comment per method describing intent is\n"
+        f"    encouraged; do not write full method bodies.\n"
+        f"  - Output ONE fenced code block per the output contract above.\n"
+    )
+
+
+def validate_blueprint(
+    blueprint_code: str,
+    runner: "runners.Runner",
+    target_file: str,
+    scratch_dir: Path,
+) -> tuple[bool, str]:
+    """Per-language structural check on the blueprint.
+
+    Returns (ok, error_tail). Failures produce a short error message
+    suitable for logging or feeding back to the model.
+
+    Currently supported:
+      - python: ast.parse for syntax
+      - dart:   write to scratch, run `dart analyze --fatal-warnings`
+      - cpp:    write to scratch, run `g++ -fsyntax-only -std=c++20`
+      - others: skip (return ok=True without checking)
+    """
+    if not blueprint_code.strip():
+        return False, "blueprint was empty"
+
+    target = scratch_dir / target_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(blueprint_code, encoding="utf-8")
+
+    fence = runner.fence
+    if fence == "python":
+        import ast
+        try:
+            ast.parse(blueprint_code)
+            return True, ""
+        except SyntaxError as e:
+            return False, f"python syntax error: {e}"
+
+    if fence == "dart":
+        try:
+            res = subprocess.run(
+                ["dart", "analyze", "--fatal-warnings", str(target)],
+                cwd=scratch_dir,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=60,
+                shell=(sys.platform == "win32"),
+            )
+            if res.returncode == 0:
+                return True, ""
+            tail = (res.stdout + res.stderr)[-1500:]
+            return False, f"dart analyze rc={res.returncode}\n{tail}"
+        except FileNotFoundError:
+            return True, "dart not on PATH; skipping blueprint validation"
+        except subprocess.TimeoutExpired:
+            return False, "dart analyze timed out"
+
+    if fence in ("c++", "cpp"):
+        try:
+            res = subprocess.run(
+                ["g++", "-fsyntax-only", "-std=c++20",
+                 "-I", "include", str(target)],
+                cwd=scratch_dir,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=60,
+                shell=(sys.platform == "win32"),
+            )
+            if res.returncode == 0:
+                return True, ""
+            return False, f"g++ -fsyntax-only rc={res.returncode}\n{res.stderr[-1500:]}"
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            return True, f"g++ unavailable, skipping: {e}"
+
+    # Languages without a configured validator — skip without failing.
+    return True, f"no validator for fence={fence}; skipping"
+
+
 def build_retry_context(
     failure_outcome: str,
     prior_output: str,
@@ -411,6 +680,80 @@ def execute_task(
         scratch.rmdir()
         shutil.copytree(target_dir, scratch, ignore=SCRATCH_IGNORE)
 
+        # Per-task contract binding. Three sources, in priority order:
+        #   1. LOOM_EXEC_CONTRACT=1 + spec store has a contract for the
+        #      target file → use Opus's pre-authored contract directly.
+        #      This is the negotiated-contract path (Tier 3): Opus owns
+        #      the design; qwen implements against it; amendments come
+        #      back to Opus when a missing-symbol failure surfaces.
+        #   2. LOOM_EXEC_BLUEPRINT=1 → run a qwen blueprint pass and
+        #      use that as the binding (legacy Tier 3 — kept for A/B).
+        #   3. Neither → unconstrained body pass (Tier 2 only).
+        blueprint_code: str | None = None
+        contract_from_store: bool = False
+        target_file: str | None = (
+            task["files_to_modify"][0] if task["files_to_modify"] else None)
+        parent_spec_id = task.get("parent_spec") or ""
+
+        if (os.environ.get("LOOM_EXEC_CONTRACT", "0") == "1"
+                and target_file and parent_spec_id):
+            contract = load_contract_from_store(
+                store, parent_spec_id, target_file)
+            if contract:
+                blueprint_code = contract
+                contract_from_store = True
+                print(f"[exec] contract from spec store  "
+                      f"{len(contract)} chars  "
+                      f"file={target_file}")
+                prompt = services.task_build_prompt(
+                    store, task_id, target_dir=target_dir, runner=runner,
+                    available_deps=available_deps,
+                    blueprint=blueprint_code,
+                )
+            else:
+                print(f"[exec] no contract in store for {target_file}")
+        elif (os.environ.get("LOOM_EXEC_BLUEPRINT", "0") == "1"
+              and target_file):
+            print(f"[exec] blueprint pass for {target_file}...")
+            blueprint_prompt = build_blueprint_prompt(
+                prompt, runner, target_file)
+            try:
+                bp_llm = call_ollama(model, blueprint_prompt, temperature=0.0)
+                bp_code = extract_code(bp_llm["content"], fence=runner.fence)
+            except Exception as e:
+                print(f"[exec] blueprint llm error: {e}; falling through")
+                bp_code = None
+
+            if bp_code:
+                ok, err_tail = validate_blueprint(
+                    bp_code, runner, target_file, scratch)
+                if ok:
+                    blueprint_code = bp_code
+                    print(f"[exec] blueprint validated  "
+                          f"{bp_llm['elapsed_s']:.1f}s  "
+                          f"{len(bp_code)} chars  in={bp_llm['input_tokens']}  "
+                          f"out={bp_llm['output_tokens']}")
+                else:
+                    print(f"[exec] blueprint INVALID  "
+                          f"{bp_llm['elapsed_s']:.1f}s")
+                    print(f"[exec] blueprint err: {err_tail[:300]}")
+            else:
+                print("[exec] blueprint extract failed (no fence)")
+
+            # Restore scratch from a fresh copy so the body pass starts
+            # from clean state regardless of whether blueprint wrote files.
+            shutil.rmtree(scratch)
+            shutil.copytree(target_dir, scratch, ignore=SCRATCH_IGNORE)
+
+            # Rebuild base prompt with the validated blueprint as a binding.
+            if blueprint_code:
+                prompt = services.task_build_prompt(
+                    store, task_id, target_dir=target_dir, runner=runner,
+                    available_deps=available_deps,
+                    blueprint=blueprint_code,
+                )
+                print(f"[exec] body prompt with blueprint: {len(prompt)} chars")
+
         for attempt in range(1, RETRY_LIMIT + 1):
             # Build per-attempt prompt; only the first uses no retry context.
             if attempt == 1:
@@ -426,6 +769,7 @@ def execute_task(
                     store, task_id, target_dir=target_dir, runner=runner,
                     available_deps=available_deps,
                     retry_context=retry_ctx,
+                    blueprint=blueprint_code,
                 )
                 print(f"[exec] retry attempt {attempt}/{RETRY_LIMIT}  "
                       f"prompt: {len(attempt_prompt)} chars")
@@ -536,6 +880,245 @@ def execute_task(
                 print(f"[exec] test_fail on attempt {attempt}; retrying with error feedback")
                 continue
 
+            # Negotiated-contract amendment path. Only fires when:
+            #   1. We have a contract from the spec store (Opus's
+            #      original — the qwen blueprint path can't amend).
+            #   2. The failure tail names a symbol the contract didn't
+            #      declare (classify_failure → "architect").
+            #   3. The persistent Opus session is available so we can
+            #      reuse the cached planner context cheaply.
+            # On success the amended contract is written back to the
+            # store, the body is retried once with the new contract,
+            # and a ContractAmendment event is recorded with the
+            # outcome for downstream traceability.
+            opus_session_path = os.environ.get("LOOM_OPUS_SESSION", "")
+            amend_via_opus = (
+                os.environ.get("LOOM_EXEC_AMEND_VIA_OPUS", "0") == "1")
+            amendment_recovered = False
+
+            # Always classify architect-class failures so they're visible
+            # in the exec log even when Opus-based amendment is disabled.
+            # In production-mode use (Loom called as a tool from a Claude
+            # Code session), the calling agent reads the structured
+            # outcome and decides whether to update the contract.
+            if contract_from_store and target_file and parent_spec_id:
+                fail_class_pre, missing_pre = classify_failure(last_tail)
+                if fail_class_pre == "architect":
+                    _log_run(store, {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "task_id": task_id,
+                        "event": "architect_class_failure",
+                        "file_path": target_file,
+                        "missing_symbols": missing_pre,
+                        "amend_via_opus": amend_via_opus,
+                    })
+
+            if (amend_via_opus
+                    and contract_from_store
+                    and target_file
+                    and parent_spec_id
+                    and opus_session_path
+                    and Path(opus_session_path).exists()):
+                fail_class, missing_syms = classify_failure(last_tail)
+                if fail_class == "architect":
+                    print(f"[exec] architect-class failure  "
+                          f"missing={missing_syms}  "
+                          f"opening Opus session for amendment")
+                    try:
+                        sys.path.insert(0, str(SKILL_DIR / "src"))
+                        from opus_session import OpusSession  # type: ignore
+                        opus_sess = OpusSession.load(opus_session_path)
+                    except Exception as e:
+                        print(f"[exec] failed to load Opus session: {e}")
+                        opus_sess = None
+
+                    if opus_sess is not None:
+                        # Pull the gating test text from the workspace.
+                        gating_test_text = ""
+                        try:
+                            gtt = (target_dir / task["test_to_write"]).resolve()
+                            if gtt.exists():
+                                gating_test_text = gtt.read_text(encoding="utf-8")
+                        except Exception:
+                            pass
+
+                        amendment_msg = build_amendment_user_message(
+                            target_file=target_file,
+                            original_contract=blueprint_code or "",
+                            failure_tail=last_tail,
+                            missing_symbols=missing_syms,
+                            gating_test=gating_test_text,
+                        )
+                        prior_cost = opus_sess.total_cost_usd
+                        amendment_t0 = time.perf_counter()
+                        try:
+                            opus_reply = opus_sess.send(
+                                amendment_msg, cacheable=False, max_tokens=4096)
+                        except Exception as e:
+                            print(f"[exec] amendment LLM call failed: {e}")
+                            opus_reply = ""
+                        amendment_elapsed_ms = int(
+                            (time.perf_counter() - amendment_t0) * 1000)
+                        amendment_cost = opus_sess.total_cost_usd - prior_cost
+
+                        amended = extract_amended_contract(opus_reply)
+                        ok_additive = False
+                        additive_reason = ""
+                        if amended:
+                            ok_additive, additive_reason = is_additive_amendment(
+                                blueprint_code or "", amended, runner.fence)
+                            print(f"[exec] amendment proposed  "
+                                  f"{len(amended)} chars  "
+                                  f"additive={ok_additive} ({additive_reason})  "
+                                  f"opus_cost=${amendment_cost:.4f}  "
+                                  f"opus_ms={amendment_elapsed_ms}")
+                        else:
+                            print("[exec] amendment extract failed (no fence)")
+
+                        # Persist the session regardless — its turn record
+                        # is meaningful even if the amendment was rejected.
+                        try:
+                            opus_sess.save(opus_session_path)
+                        except Exception as e:
+                            print(f"[exec] session save failed: {e}")
+
+                        if amended and ok_additive:
+                            # Validate the amended contract still compiles
+                            # against the workspace before adopting it.
+                            shutil.rmtree(scratch, ignore_errors=True)
+                            shutil.copytree(target_dir, scratch, ignore=SCRATCH_IGNORE)
+                            ok_compile, compile_tail = validate_blueprint(
+                                amended, runner, target_file, scratch)
+                            if not ok_compile:
+                                print(f"[exec] amendment rejected by validator: "
+                                      f"{compile_tail[:200]}")
+                            else:
+                                # Record the amendment event up front; mark
+                                # recovered=True only if the body retry passes.
+                                amendment_evt = services.amendment_record(
+                                    store,
+                                    spec_id=parent_spec_id,
+                                    file_path=target_file,
+                                    task_id=task_id,
+                                    original_contract=blueprint_code or "",
+                                    amended_contract=amended,
+                                    failure_tail=last_tail,
+                                    missing_symbols=missing_syms,
+                                    amender_model="opus",
+                                    opus_cost_usd=amendment_cost,
+                                    opus_duration_ms=amendment_elapsed_ms,
+                                )
+                                services.spec_set_contract(
+                                    store, parent_spec_id,
+                                    target_file, amended)
+                                blueprint_code = amended
+
+                                # Body retry once with the amended contract.
+                                # Reset scratch and rebuild prompt.
+                                shutil.rmtree(scratch, ignore_errors=True)
+                                shutil.copytree(target_dir, scratch,
+                                                 ignore=SCRATCH_IGNORE)
+                                amend_retry_ctx = build_retry_context(
+                                    failure_outcome="amendment_retry",
+                                    prior_output=last_code,
+                                    error_tail=last_tail,
+                                    attempt_number=attempt + 1,
+                                )
+                                amend_prompt = services.task_build_prompt(
+                                    store, task_id, target_dir=target_dir,
+                                    runner=runner,
+                                    available_deps=available_deps,
+                                    blueprint=blueprint_code,
+                                    retry_context=amend_retry_ctx,
+                                )
+                                print(f"[exec] body retry with amended contract  "
+                                      f"prompt={len(amend_prompt)} chars")
+                                try:
+                                    llm_a = call_ollama(
+                                        model, amend_prompt, temperature=0.0)
+                                except Exception as e:
+                                    print(f"[exec] amendment-retry call failed: {e}")
+                                    llm_a = None
+
+                                if llm_a is not None:
+                                    print(f"[exec] {model} (post-amendment): "
+                                          f"{llm_a['elapsed_s']:.1f}s  "
+                                          f"in={llm_a['input_tokens']}  "
+                                          f"out={llm_a['output_tokens']}")
+                                    code_a = extract_code(
+                                        llm_a["content"], fence=runner.fence)
+                                    if code_a:
+                                        scratch_target = (
+                                            scratch / Path(task["files_to_modify"][0]))
+                                        if runner.apply_mode == "replace":
+                                            scratch_target.write_text(
+                                                code_a, encoding="utf-8")
+                                        else:
+                                            base_path = (
+                                                target_dir / task["files_to_modify"][0])
+                                            existing = (
+                                                base_path.read_text(encoding="utf-8")
+                                                if base_path.exists() else "")
+                                            scratch_target.write_text(
+                                                existing + "\n\n" + code_a,
+                                                encoding="utf-8")
+                                        passed_a, total_a, tail_a = run_grading(
+                                            task["test_to_write"], cwd=scratch,
+                                            runner=runner,
+                                        )
+                                        print(f"[exec] grading (post-amendment): "
+                                              f"{passed_a}/{total_a}")
+                                        if total_a > 0 and passed_a == total_a:
+                                            real_target = (
+                                                target_dir
+                                                / task["files_to_modify"][0])
+                                            real_target.parent.mkdir(
+                                                parents=True, exist_ok=True)
+                                            shutil.copy2(scratch_target, real_target)
+                                            services.task_complete(store, task_id)
+                                            services.amendment_mark_recovered(
+                                                store,
+                                                amendment_evt["amendment_id"],
+                                                recovered=True,
+                                                recovery_attempts=1,
+                                            )
+                                            amendment_recovered = True
+                                            _log_run(store, {
+                                                "ts": datetime.now(
+                                                    timezone.utc).isoformat(),
+                                                "task_id": task_id,
+                                                "model": model,
+                                                "outcome": "complete_via_amendment",
+                                                "passed": passed_a, "total": total_a,
+                                                "amendment_id": amendment_evt[
+                                                    "amendment_id"],
+                                                "missing_symbols": missing_syms,
+                                                "elapsed_s": round(
+                                                    time.perf_counter() - t0, 2),
+                                            })
+                                            return {
+                                                "task_id": task_id,
+                                                "outcome": "complete_via_amendment",
+                                                "passed": passed_a,
+                                                "total": total_a,
+                                                "attempts": attempt,
+                                                "amendment_id": amendment_evt[
+                                                    "amendment_id"],
+                                                "modified_file": str(real_target),
+                                            }
+                                        # Body still failed; mark amendment
+                                        # not-recovered and fall through to
+                                        # implementer escalation.
+                                        passed, total, tail = passed_a, total_a, tail_a
+                                        last_code = code_a
+                                        last_tail = tail_a
+                                services.amendment_mark_recovered(
+                                    store,
+                                    amendment_evt["amendment_id"],
+                                    recovered=False,
+                                    recovery_attempts=1,
+                                )
+
             # Tier 2 #6 — escalation: configured executor exhausted its
             # retry budget. Try ONE more attempt with the code-specialized
             # fallback. Only happens at attempt == RETRY_LIMIT, and the
@@ -553,6 +1136,7 @@ def execute_task(
                     store, task_id, target_dir=target_dir, runner=runner,
                     available_deps=available_deps,
                     retry_context=escalate_ctx,
+                    blueprint=blueprint_code,
                 )
                 try:
                     llm_e = call_ollama(ESCALATE_MODEL, escalate_prompt,

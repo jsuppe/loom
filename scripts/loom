@@ -1652,6 +1652,116 @@ def cmd_task_prompt(args):
     return 0
 
 
+def cmd_spec_contract(args):
+    """Read or set the per-file contract block on a Specification.
+
+    Read mode (no --contract / --from-file): prints the current contract
+    text for the given (spec_id, file_path), or '(no contract)' if unset.
+
+    Set mode (--contract or --from-file given): writes the contract to
+    the spec store. The contract is a declaration-only language fragment
+    (e.g. a `dart-contract` block) used by `loom_exec` as the body-pass
+    binding when LOOM_EXEC_CONTRACT=1.
+    """
+    store = LoomStore(args.project)
+    setting = args.contract is not None or args.from_file is not None
+
+    if not setting:
+        contract = services.spec_get_contract(store, args.spec_id, args.file_path)
+        if args.json:
+            print(json.dumps({
+                "spec_id": args.spec_id,
+                "file_path": args.file_path,
+                "contract": contract,
+            }, indent=2))
+            return 0
+        if not contract:
+            print("(no contract)")
+            return 0
+        print(contract)
+        return 0
+
+    # Set mode — gather the contract text.
+    if args.from_file:
+        contract_text = Path(args.from_file).read_text(encoding="utf-8")
+    elif args.contract == "-":
+        contract_text = sys.stdin.read()
+    else:
+        contract_text = args.contract or ""
+
+    if not contract_text.strip():
+        print("error: contract is empty", file=sys.stderr)
+        return 1
+
+    try:
+        result = services.spec_set_contract(
+            store, args.spec_id, args.file_path, contract_text)
+    except LookupError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    print(f"set contract for {result['file_path']} on {result['spec_id']}  "
+          f"({result['contract_chars']} chars; "
+          f"{result['files_with_contracts']} files now have contracts)")
+    return 0
+
+
+def cmd_amendments(args):
+    """List or inspect contract-amendment events."""
+    store = LoomStore(args.project)
+    recovered = (
+        None if args.recovered is None
+        else args.recovered == "true"
+    )
+    if args.show:
+        amendment = store.get_amendment(args.show)
+        if amendment is None:
+            print(f"amendment not found: {args.show}", file=sys.stderr)
+            return 1
+        if args.json:
+            from dataclasses import asdict
+            print(json.dumps(asdict(amendment), indent=2))
+            return 0
+        print(f"AMD: {amendment.id}")
+        print(f"  spec_id      : {amendment.spec_id}")
+        print(f"  file         : {amendment.file_path}")
+        print(f"  task         : {amendment.task_id}")
+        print(f"  amender      : {amendment.amender_model}")
+        print(f"  cost (USD)   : ${amendment.opus_cost_usd:.4f}")
+        print(f"  recovered    : {amendment.recovered}  "
+              f"(after {amendment.recovery_attempts} body attempts)")
+        print(f"  missing      : {', '.join(amendment.missing_symbols)}")
+        print(f"  failure tail :")
+        print("    " + "\n    ".join(amendment.failure_tail.splitlines()))
+        print(f"  --- ORIGINAL CONTRACT ({len(amendment.original_contract)} chars) ---")
+        print(amendment.original_contract)
+        print(f"  --- AMENDED CONTRACT ({len(amendment.amended_contract)} chars) ---")
+        print(amendment.amended_contract)
+        return 0
+
+    rows = services.amendment_list(
+        store,
+        spec_id=args.spec,
+        file_path=args.file,
+        recovered=recovered,
+    )
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("(no amendments)")
+        return 0
+    print(f"{len(rows)} amendment(s):")
+    for r in rows:
+        flag = "✓" if r["recovered"] else "✗"
+        print(f"  {flag} {r['amendment_id']}  {r['file_path']}  "
+              f"missing={','.join(r['missing_symbols'])}  "
+              f"by={r['amender_model']}  "
+              f"${r['opus_cost_usd']:.4f}  "
+              f"task={r['task_id']}")
+    return 0
+
+
 def cmd_decompose(args):
     """Decompose a spec into proposed tasks; optionally persist them."""
     store = LoomStore(args.project)
@@ -1930,6 +2040,24 @@ def main():
     p_spec_link.add_argument("spec_id", help="Specification ID")
     p_spec_link.add_argument("file", help="File to link")
     p_spec_link.add_argument("--lines", help="Line range (e.g., 42-78)")
+
+    # spec-contract — set or read the per-file contract block
+    p_spec_contract = sp(
+        "spec-contract",
+        help="Set or read the per-file public-API contract on a Specification.",
+    )
+    p_spec_contract.add_argument("spec_id", help="Specification ID (SPEC-xxx)")
+    p_spec_contract.add_argument("file_path",
+                                  help="Target file path (e.g. lib/x.dart)")
+    p_spec_contract.add_argument(
+        "--contract", default=None,
+        help="Contract text. Use '-' to read from stdin. "
+             "Omit to print the current contract.")
+    p_spec_contract.add_argument(
+        "--from-file", default=None,
+        help="Read the contract text from this path on disk.")
+    p_spec_contract.add_argument("--json", "-j", action="store_true",
+                                  help="Output as JSON (read mode only)")
     
     # pattern (add design pattern)
     p_pattern = sp("pattern", help="Add a shared design pattern")
@@ -2025,6 +2153,22 @@ def main():
              "(default: $LOOM_TARGET_DIR or cwd).",
     )
 
+    # amendments (negotiated-contract event log)
+    p_amd = sp(
+        "amendments",
+        help="List contract-amendment events from the negotiated-contract loop",
+    )
+    p_amd.add_argument("--spec", default=None,
+                       help="Filter by parent spec id (SPEC-xxx)")
+    p_amd.add_argument("--file", default=None,
+                       help="Filter by target file path (e.g. lib/x.dart)")
+    p_amd.add_argument("--recovered", default=None,
+                       choices=["true", "false"],
+                       help="Filter by recovery outcome")
+    p_amd.add_argument("--show", default=None,
+                       help="Print the full original/amended contracts for AMD-xxx")
+    p_amd.add_argument("--json", "-j", action="store_true", help="Output as JSON")
+
     # decompose (spec -> proposed tasks via LLM)
     p_dec = sp(
         "decompose",
@@ -2083,6 +2227,7 @@ def main():
         "spec": cmd_spec_add,
         "specs": cmd_spec_list,
         "spec-link": cmd_spec_link,
+        "spec-contract": cmd_spec_contract,
         "pattern": cmd_pattern_add,
         "patterns": cmd_pattern_list,
         "pattern-apply": cmd_pattern_apply,
@@ -2091,6 +2236,7 @@ def main():
         "cost": cmd_cost,
         "task": cmd_task,
         "decompose": cmd_decompose,
+        "amendments": cmd_amendments,
     }
     
     return commands[args.command](args)

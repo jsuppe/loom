@@ -82,6 +82,13 @@ class Specification:
     # `loom spec --test` so downstream Task decomposition has a real file
     # to grade against (FINDINGS-wild F10).
     test_file: str = ""
+    # Per-file public-API contracts (target_file_path → contract_text). The
+    # contract is a declaration-only language fragment (e.g. a `dart-contract`
+    # block) that pins the public symbol shape for one file. Populated by the
+    # planner (Opus); may be amended by the negotiated-contract loop in
+    # loom_exec when a body pass exposes a missing symbol. Stored as a JSON
+    # string in ChromaDB metadata to keep the collection schema flat.
+    contracts_json: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -99,7 +106,23 @@ class Specification:
         d.setdefault('superseded_at', None)
         d.setdefault('superseded_by', None)
         d.setdefault('test_file', '')
+        d.setdefault('contracts_json', '')
         return cls(**d)
+
+    def get_contracts(self) -> Dict[str, str]:
+        """Decode contracts_json into a dict. Empty string → {}."""
+        import json as _json
+        if not self.contracts_json:
+            return {}
+        try:
+            return _json.loads(self.contracts_json)
+        except _json.JSONDecodeError:
+            return {}
+
+    def set_contracts(self, contracts: Dict[str, str]) -> None:
+        """Encode the dict back into contracts_json."""
+        import json as _json
+        self.contracts_json = _json.dumps(contracts) if contracts else ""
 
 
 @dataclass
@@ -227,6 +250,56 @@ class Task:
         return all(dep in completed_task_ids for dep in self.depends_on)
 
 
+@dataclass
+class ContractAmendment:
+    """One event in the negotiated-contract loop.
+
+    Recorded when an executor body pass surfaces a symbol that the planner
+    (Opus) didn't include in the per-file contract, and a follow-up Opus
+    call produces an amended contract that recovers the body. Each
+    amendment is an immutable event — the current contract is on the
+    parent Specification, while the amendment history is here.
+    """
+    id: str                            # AMD-xxx
+    spec_id: str                       # SPEC-xxx the amendment applies to
+    file_path: str                     # e.g. "lib/types/inventory.dart"
+    task_id: str                       # TASK-xxx that triggered the amendment
+    timestamp: str                     # ISO created_at
+    original_contract: str             # contract before this amendment
+    amended_contract: str              # contract after this amendment
+    failure_tail: str                  # body-pass error tail that triggered it
+    missing_symbols: List[str]         # symbol names extracted from failure
+    amender_model: str                 # "opus", "qwen3.5:27b", etc.
+    opus_cost_usd: float = 0.0         # cost of the amendment call
+    opus_duration_ms: int = 0          # wall time of the amendment call
+    recovered: bool = False            # did body pass after amendment?
+    recovery_attempts: int = 0         # body-pass attempts post-amendment
+    project: str = ""                  # filterable
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        if not d.get("missing_symbols"):
+            d["missing_symbols"] = ["TBD"]
+        return d
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ContractAmendment":
+        d.setdefault("opus_cost_usd", 0.0)
+        d.setdefault("opus_duration_ms", 0)
+        d.setdefault("recovered", False)
+        d.setdefault("recovery_attempts", 0)
+        d.setdefault("project", "")
+        if d.get("missing_symbols") == ["TBD"]:
+            d["missing_symbols"] = []
+        return cls(**d)
+
+
+def generate_amendment_id() -> str:
+    """Return a fresh AMD-xxx id."""
+    import uuid
+    return f"AMD-{uuid.uuid4().hex[:12]}"
+
+
 class LoomStore:
     """
     Vector store for Loom data.
@@ -282,6 +355,11 @@ class LoomStore:
         self.tasks = self.client.get_or_create_collection(
             name="tasks",
             metadata={"description": "Atomic work items — executable by small-model runners"}
+        )
+
+        self.contract_amendments = self.client.get_or_create_collection(
+            name="contract_amendments",
+            metadata={"description": "Immutable event log of negotiated-contract amendments"}
         )
     
     # ==================== Requirements ====================
@@ -753,6 +831,72 @@ class LoomStore:
             }
             for i in range(len(results["ids"][0]))
         ]
+
+    # ==================== Contract Amendments ====================
+
+    def add_amendment(
+        self, amendment: ContractAmendment, embedding: List[float]
+    ) -> None:
+        """Append an amendment event. Embedding indexes the failure_tail
+        so we can semantic-search "what went wrong" across runs."""
+        amendment.project = amendment.project or self.project
+        doc = (
+            f"{amendment.file_path} | "
+            f"missing: {','.join(amendment.missing_symbols)} | "
+            f"{amendment.failure_tail[:500]}"
+        )
+        self.contract_amendments.upsert(
+            ids=[amendment.id],
+            embeddings=[embedding],
+            metadatas=[amendment.to_dict()],
+            documents=[doc],
+        )
+
+    def get_amendment(self, amendment_id: str) -> Optional[ContractAmendment]:
+        result = self.contract_amendments.get(
+            ids=[amendment_id], include=["metadatas"])
+        if result["ids"]:
+            return ContractAmendment.from_dict(result["metadatas"][0])
+        return None
+
+    def list_amendments(
+        self,
+        spec_id: Optional[str] = None,
+        file_path: Optional[str] = None,
+        recovered: Optional[bool] = None,
+    ) -> List[ContractAmendment]:
+        """List amendments, optionally filtered. ChromaDB metadata filters
+        are limited (no list-membership), so we filter Python-side."""
+        result = self.contract_amendments.get(include=["metadatas"])
+        amendments = [
+            ContractAmendment.from_dict(m) for m in result["metadatas"]
+        ]
+        if spec_id is not None:
+            amendments = [a for a in amendments if a.spec_id == spec_id]
+        if file_path is not None:
+            amendments = [a for a in amendments if a.file_path == file_path]
+        if recovered is not None:
+            amendments = [a for a in amendments if a.recovered == recovered]
+        amendments.sort(key=lambda a: a.timestamp)
+        return amendments
+
+    def update_amendment(
+        self, amendment_id: str, updates: Dict[str, Any]
+    ) -> Optional[ContractAmendment]:
+        """Patch a few fields on an amendment (typically `recovered` and
+        `recovery_attempts` after the body retry settles)."""
+        amendment = self.get_amendment(amendment_id)
+        if not amendment:
+            return None
+        for k, v in updates.items():
+            if hasattr(amendment, k):
+                setattr(amendment, k, v)
+        result = self.contract_amendments.get(
+            ids=[amendment_id], include=["embeddings"])
+        emb = (result["embeddings"][0] if result["embeddings"] is not None
+               and len(result["embeddings"]) > 0 else [0.0] * 768)
+        self.add_amendment(amendment, emb)
+        return amendment
 
     # ==================== Chat Messages ====================
 
