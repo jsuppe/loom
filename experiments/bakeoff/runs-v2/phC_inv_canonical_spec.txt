@@ -1,0 +1,784 @@
+```text
+Implementation Spec — `shop` (dart-inventory benchmark)
+========================================================
+
+GLOBAL CROSS-FILE COMMITMENTS (read first; binding for every file below)
+------------------------------------------------------------------------
+
+1.  ERROR HIERARCHY ROOT
+    `DomainError` is a CONCRETE class that DOES NOT extend Exception —
+    it `implements Exception`. It has a single `final String message`
+    field and a single positional constructor `DomainError(this.message)`.
+    Override `toString` to `'$runtimeType: $message'`.
+    Every subclass `extends DomainError` and forwards via `super.message`,
+    e.g. `class ValidationError extends DomainError { ValidationError(super.message); }`.
+    EXACT subclass names (tests assert on type — DO NOT rename, merge,
+    or add):
+      - ValidationError
+      - NotFoundError
+      - ConflictError
+      - InsufficientStockError
+      - InvalidTransitionError
+      - ReservationError
+
+2.  ENUM
+    `enum OrderStatus { newly, paid, shipped, delivered, cancelled }`.
+    `newly` is intentional — `new` is a reserved Dart keyword and CANNOT
+    be an enum value. Every initial-creation transition uses
+    `OrderStatus.newly`.
+
+3.  RECORDS
+    Order lines are passed as a `List<({String sku, int quantity})>` —
+    Dart 3 named-record syntax. Access as `line.sku`, `line.quantity`.
+
+4.  ID FORMATS
+    - Reservation tokens: `'rsv-' + counter.toString().padLeft(6, '0')`,
+      monotonically ascending starting from 1 → `rsv-000001`.
+    - Orders:               `'ord-' + counter.toString().padLeft(6, '0')`,
+      monotonically ascending starting from 1 → `ord-000001`.
+    Counters live on the SERVICE instance, not on Store, and are NOT
+    reset by `Store.restore`.
+
+5.  TYPE PRECISION
+    `Item.unitPrice` is `double` (NOT `int`). `Product.price` is `double`.
+    `StockLevel.onHand`, `StockLevel.reserved`, `Item.quantity`,
+    `ReservationToken.quantity` are `int`.
+
+6.  MUTABILITY
+    - Mutable: `Customer.addresses` (the list), `StockLevel.onHand`,
+      `StockLevel.reserved`, `ReservationToken.committed`,
+      `ReservationToken.released`, `Order.status`, `Order.history`
+      (the list contents).
+    - Immutable: `Product`, `Address`, `Item`, `Transition`.
+    - `Customer` itself is a mutable holder (addresses list grows) but
+      its `id`/`name`/`email` are `final`.
+    - `Order.id`, `Order.customerId`, `Order.items` (the reference) and
+      `Order.reservationTokens` (the reference) are `final`. Lists they
+      point at are still mutable in place.
+
+7.  DERIVED GETTERS
+    - `StockLevel.available` ⇒ `onHand - reserved`.
+    - `ReservationToken.isOpen` ⇒ `!committed && !released`.
+    - `Order.total` ⇒ sum of `item.unitPrice * item.quantity`, returned
+      as `double`.
+
+8.  SNAPSHOT/RESTORE DEEP-COPY RULES
+    `Store.snapshot()` MUST deep-copy every container of mutable state
+    so that mutations after the snapshot do NOT bleed back via
+    `restore()`. Customers and Products are immutable, so
+    `Map<String,X>.from(other)` (shallow) is sufficient. StockLevel,
+    Order, ReservationToken are mutable, so each value must be cloned.
+    `restore(Snapshot)` must `clear()` the live maps then refill them
+    with FRESH clones from the snapshot's maps — NOT direct references —
+    so subsequent mutations on the live store do not mutate the
+    snapshot, and re-restoring the same snapshot still works.
+
+9.  IMPORT PATHS
+    Cross-file imports use `package:shop/<path>.dart` form.
+    Errors are defined in `package:shop/errors.dart`. Type files import
+    from `package:shop/types/<name>.dart`. Persistence and services
+    import the types they orchestrate.
+
+10. CONSTRUCTOR PATTERN
+    Use `required this.x` named-param init for fields that don't need
+    runtime validation. When validation IS required (e.g. id non-empty,
+    email contains '@', price > 0), use a body that throws
+    `ValidationError`. `const` constructors are kept ONLY where the type
+    is fully immutable AND has no body (Address, Item, Transition).
+
+================================================================
+### lib/errors.dart
+================================================================
+
+Imports: none.
+
+Public symbols:
+
+- `class DomainError implements Exception`
+  - `final String message;`
+  - `DomainError(this.message);`  — single positional, NOT named.
+  - `@override String toString() => '$runtimeType: $message';`
+    Bodied (non-const). Concrete (NOT abstract) so direct
+    instantiation compiles, but the codebase only ever throws
+    subclasses.
+
+- Six subclasses, EACH declared verbatim:
+    `class ValidationError extends DomainError { ValidationError(super.message); }`
+    `class NotFoundError extends DomainError { NotFoundError(super.message); }`
+    `class ConflictError extends DomainError { ConflictError(super.message); }`
+    `class InsufficientStockError extends DomainError { InsufficientStockError(super.message); }`
+    `class InvalidTransitionError extends DomainError { InvalidTransitionError(super.message); }`
+    `class ReservationError extends DomainError { ReservationError(super.message); }`
+
+  Each subclass has NO additional fields, NO additional constructors,
+  NO methods. They exist solely to be matched by `is` / `catch on T`
+  in tests.
+
+```dart-contract
+class DomainError implements Exception {
+  final String message;
+  DomainError(this.message);
+  @override
+  String toString() => throw UnimplementedError();
+}
+
+class ValidationError extends DomainError {
+  ValidationError(super.message);
+}
+
+class NotFoundError extends DomainError {
+  NotFoundError(super.message);
+}
+
+class ConflictError extends DomainError {
+  ConflictError(super.message);
+}
+
+class InsufficientStockError extends DomainError {
+  InsufficientStockError(super.message);
+}
+
+class InvalidTransitionError extends DomainError {
+  InvalidTransitionError(super.message);
+}
+
+class ReservationError extends DomainError {
+  ReservationError(super.message);
+}
+```
+
+================================================================
+### lib/types/customers.dart
+================================================================
+
+Imports:
+  `import 'package:shop/errors.dart';`
+
+Public symbols:
+
+- `class Address` — IMMUTABLE value type with a `const` constructor.
+  - `final String street;`
+  - `final String city;`
+  - `final String postalCode;`
+  - `const Address({required this.street, required this.city, required this.postalCode});`
+  No validation. Tests may construct it as `const Address(...)`.
+
+- `class Customer` — mutable holder.
+  - `final String id;`
+  - `final String name;`
+  - `final String email;`
+  - `final List<Address> addresses;`  (list itself is mutable; field
+    holds a reference to a growable list)
+  - Constructor:
+    `Customer({required this.id, required this.name, required this.email, List<Address>? addresses}) : addresses = addresses ?? [] { ... }`
+    Body throws `ValidationError` if any of:
+      `id.isEmpty`           → `ValidationError('id must be non-empty')`
+      `name.isEmpty`         → `ValidationError('name must be non-empty')`
+      `!email.contains('@')` → `ValidationError('email must contain @')`
+    NOT const (has body, has growable list default).
+
+```dart-contract
+class Address {
+  final String street;
+  final String city;
+  final String postalCode;
+  const Address({
+    required this.street,
+    required this.city,
+    required this.postalCode,
+  });
+}
+
+class Customer {
+  final String id;
+  final String name;
+  final String email;
+  final List<Address> addresses;
+  Customer({
+    required this.id,
+    required this.name,
+    required this.email,
+    List<Address>? addresses,
+  });
+}
+```
+
+================================================================
+### lib/types/products.dart
+================================================================
+
+Imports:
+  `import 'package:shop/errors.dart';`
+
+Public symbols:
+
+- `class Product` — IMMUTABLE value type. NOT const (has validation body).
+  - `final String sku;`
+  - `final String name;`
+  - `final double price;`
+  - Constructor:
+    `Product({required this.sku, required this.name, required this.price}) { ... }`
+    Body throws:
+      `sku.isEmpty`   → `ValidationError('sku must be non-empty')`
+      `name.isEmpty`  → `ValidationError('name must be non-empty')`
+      `price <= 0`    → `ValidationError('price must be > 0')`
+
+```dart-contract
+class Product {
+  final String sku;
+  final String name;
+  final double price;
+  Product({
+    required this.sku,
+    required this.name,
+    required this.price,
+  });
+}
+```
+
+================================================================
+### lib/types/inventory.dart
+================================================================
+
+Imports: none. (Pure data, no validation needed beyond type system.)
+
+Public symbols:
+
+- `class StockLevel` — MUTABLE. Constructor MUST accept `required String sku`.
+  - `final String sku;`
+  - `int onHand;`     — default `0`.
+  - `int reserved;`   — default `0`.
+  - Constructor:
+    `StockLevel({required this.sku, this.onHand = 0, this.reserved = 0});`
+    NO body. NO `const` (mutable fields).
+  - `int get available => onHand - reserved;`
+
+- `class ReservationToken` — MUTABLE flags.
+  - `final String tokenId;`
+  - `final String orderId;`
+  - `final String sku;`
+  - `final int quantity;`
+  - `bool committed;`  — default `false`.
+  - `bool released;`   — default `false`.
+  - Constructor:
+    `ReservationToken({required this.tokenId, required this.orderId, required this.sku, required this.quantity, this.committed = false, this.released = false});`
+    NO body. NO `const`.
+  - `bool get isOpen => !committed && !released;`
+
+```dart-contract
+class StockLevel {
+  final String sku;
+  int onHand;
+  int reserved;
+  StockLevel({
+    required this.sku,
+    this.onHand = 0,
+    this.reserved = 0,
+  });
+  int get available => throw UnimplementedError();
+}
+
+class ReservationToken {
+  final String tokenId;
+  final String orderId;
+  final String sku;
+  final int quantity;
+  bool committed;
+  bool released;
+  ReservationToken({
+    required this.tokenId,
+    required this.orderId,
+    required this.sku,
+    required this.quantity,
+    this.committed = false,
+    this.released = false,
+  });
+  bool get isOpen => throw UnimplementedError();
+}
+```
+
+================================================================
+### lib/types/orders.dart
+================================================================
+
+Imports:
+  `import 'package:shop/errors.dart';`
+
+Public symbols:
+
+- `enum OrderStatus { newly, paid, shipped, delivered, cancelled }`
+  EXACT order, EXACT spelling. `newly` (NOT `new`).
+
+- `class Item` — IMMUTABLE value type, `const` constructor.
+  - `final String sku;`
+  - `final String name;`
+  - `final double unitPrice;`   ← double, NOT int.
+  - `final int quantity;`
+  - `const Item({required this.sku, required this.name, required this.unitPrice, required this.quantity});`
+  - `double get lineTotal => unitPrice * quantity;`
+  No validation; callers (OrderService.place) prevalidate.
+
+- `class Transition` — IMMUTABLE record of a status change.
+  - `final OrderStatus? fromStatus;`   ← NULLABLE; null on initial create.
+  - `final OrderStatus toStatus;`
+  - `final DateTime timestamp;`
+  - `const Transition({required this.fromStatus, required this.toStatus, required this.timestamp});`
+    (Const constructor is fine even though `DateTime` is rarely a
+    compile-time constant — callers invoke without `const`.)
+
+- `class Order` — mutable status + history.
+  - `final String id;`
+  - `final String customerId;`
+  - `final List<Item> items;`           (list reference is final;
+                                         contents shouldn't be mutated
+                                         by services, but the field
+                                         itself is just `final`)
+  - `OrderStatus status;`               default `OrderStatus.newly`.
+  - `final List<Transition> history;`   (mutable contents — appended to)
+  - `final List<String> reservationTokens;`  (mutable contents — token
+                                              ids stored at place time)
+  - `double get total => items.fold(0.0, (sum, it) => sum + it.unitPrice * it.quantity);`
+  - Constructor:
+    ```
+    Order({
+      required this.id,
+      required this.customerId,
+      required this.items,
+      this.status = OrderStatus.newly,
+      List<Transition>? history,
+      List<String>? reservationTokens,
+    })  : history = history ?? [],
+          reservationTokens = reservationTokens ?? [] {
+      if (id.isEmpty)         throw ValidationError('order id must be non-empty');
+      if (customerId.isEmpty) throw ValidationError('customerId must be non-empty');
+      if (items.isEmpty)      throw ValidationError('items must be non-empty');
+    }
+    ```
+    NOT `const` (has body, has list defaults).
+
+```dart-contract
+enum OrderStatus { newly, paid, shipped, delivered, cancelled }
+
+class Item {
+  final String sku;
+  final String name;
+  final double unitPrice;
+  final int quantity;
+  const Item({
+    required this.sku,
+    required this.name,
+    required this.unitPrice,
+    required this.quantity,
+  });
+  double get lineTotal => throw UnimplementedError();
+}
+
+class Transition {
+  final OrderStatus? fromStatus;
+  final OrderStatus toStatus;
+  final DateTime timestamp;
+  const Transition({
+    required this.fromStatus,
+    required this.toStatus,
+    required this.timestamp,
+  });
+}
+
+class Order {
+  final String id;
+  final String customerId;
+  final List<Item> items;
+  OrderStatus status;
+  final List<Transition> history;
+  final List<String> reservationTokens;
+  Order({
+    required this.id,
+    required this.customerId,
+    required this.items,
+    this.status = OrderStatus.newly,
+    List<Transition>? history,
+    List<String>? reservationTokens,
+  });
+  double get total => throw UnimplementedError();
+}
+```
+
+================================================================
+### lib/persistence.dart
+================================================================
+
+Imports:
+  `import 'package:shop/types/customers.dart';`
+  `import 'package:shop/types/products.dart';`
+  `import 'package:shop/types/inventory.dart';`
+  `import 'package:shop/types/orders.dart';`
+
+Public symbols:
+
+- `class Snapshot` — passive carrier of cloned maps.
+  - `final Map<String, Customer> customers;`
+  - `final Map<String, Product> products;`
+  - `final Map<String, StockLevel> stock;`
+  - `final Map<String, Order> orders;`
+  - `final Map<String, ReservationToken> reservations;`
+  - Constructor:
+    `Snapshot({required this.customers, required this.products, required this.stock, required this.orders, required this.reservations});`
+
+- `class Store` — five public maps + `snapshot()` and `restore(Snapshot)`.
+  - `final Map<String, Customer> customers = {};`
+  - `final Map<String, Product> products = {};`
+  - `final Map<String, StockLevel> stock = {};`
+  - `final Map<String, Order> orders = {};`
+  - `final Map<String, ReservationToken> reservations = {};`
+  - Default no-arg constructor: `Store();` (empty body or no body).
+  - `Snapshot snapshot()` — body:
+    ```
+    return Snapshot(
+      customers: Map<String, Customer>.from(customers),
+      products: Map<String, Product>.from(products),
+      stock: stock.map((k, v) => MapEntry(k,
+        StockLevel(sku: v.sku, onHand: v.onHand, reserved: v.reserved))),
+      orders: orders.map((k, v) => MapEntry(k, _cloneOrder(v))),
+      reservations: reservations.map((k, v) => MapEntry(k, _cloneToken(v))),
+    );
+    ```
+  - `void restore(Snapshot snap)` — body:
+    ```
+    customers..clear()..addAll(Map<String, Customer>.from(snap.customers));
+    products..clear()..addAll(Map<String, Product>.from(snap.products));
+    stock..clear();
+    snap.stock.forEach((k, v) =>
+      stock[k] = StockLevel(sku: v.sku, onHand: v.onHand, reserved: v.reserved));
+    orders..clear();
+    snap.orders.forEach((k, v) => orders[k] = _cloneOrder(v));
+    reservations..clear();
+    snap.reservations.forEach((k, v) => reservations[k] = _cloneToken(v));
+    ```
+    (Re-clones from the snapshot side so the snapshot stays
+    independent and re-usable.)
+  - PRIVATE helpers (not in contract block; bodies described here):
+    - `Order _cloneOrder(Order o)` — returns a NEW Order built with
+      `id: o.id, customerId: o.customerId, items: List<Item>.from(o.items),
+       status: o.status, history: List<Transition>.from(o.history),
+       reservationTokens: List<String>.from(o.reservationTokens)`.
+      Items/Transitions are immutable so `List.from` (shallow) is fine
+      — it gives us a fresh growable list whose mutations don't bleed.
+    - `ReservationToken _cloneToken(ReservationToken t)` — returns a
+      NEW ReservationToken built with
+      `tokenId, orderId, sku, quantity, committed: t.committed, released: t.released`.
+
+```dart-contract
+class Snapshot {
+  final Map<String, Customer> customers;
+  final Map<String, Product> products;
+  final Map<String, StockLevel> stock;
+  final Map<String, Order> orders;
+  final Map<String, ReservationToken> reservations;
+  Snapshot({
+    required this.customers,
+    required this.products,
+    required this.stock,
+    required this.orders,
+    required this.reservations,
+  });
+}
+
+class Store {
+  final Map<String, Customer> customers;
+  final Map<String, Product> products;
+  final Map<String, StockLevel> stock;
+  final Map<String, Order> orders;
+  final Map<String, ReservationToken> reservations;
+  Store();
+  Snapshot snapshot() => throw UnimplementedError();
+  void restore(Snapshot snap) => throw UnimplementedError();
+}
+```
+
+(Note: in the implementation the five maps are field-initialized
+inline as `= {}` and remain `final`. The contract shows them as
+`final` references; `= {}` is a default initialization detail.)
+
+================================================================
+### lib/services/customer_service.dart
+================================================================
+
+Imports:
+  `import 'package:shop/errors.dart';`
+  `import 'package:shop/persistence.dart';`
+  `import 'package:shop/types/customers.dart';`
+
+Public symbols:
+
+- `class CustomerService`
+  - `final Store _store;`
+  - `CustomerService(this._store);`
+  - `Customer register({required String id, required String name, required String email})`
+    Body:
+      - if `_store.customers.containsKey(id)`
+          → `throw ConflictError('customer $id already exists');`
+      - construct `final c = Customer(id: id, name: name, email: email);`
+        (Customer's own constructor will throw ValidationError on bad input;
+         that propagates to the caller.)
+      - `_store.customers[id] = c;`
+      - `return c;`
+  - `Customer get(String id)`
+    Body:
+      - `final c = _store.customers[id];`
+      - `if (c == null) throw NotFoundError('customer $id not found');`
+      - `return c;`
+  - `void addAddress(String customerId, Address address)`
+    Body:
+      - `final c = get(customerId);`  (raises NotFoundError if missing)
+      - `c.addresses.add(address);`
+
+```dart-contract
+class CustomerService {
+  final Store _store;
+  CustomerService(this._store);
+  Customer register({
+    required String id,
+    required String name,
+    required String email,
+  }) => throw UnimplementedError();
+  Customer get(String id) => throw UnimplementedError();
+  void addAddress(String customerId, Address address) =>
+      throw UnimplementedError();
+}
+```
+
+================================================================
+### lib/services/inventory_service.dart
+================================================================
+
+Imports:
+  `import 'package:shop/errors.dart';`
+  `import 'package:shop/persistence.dart';`
+  `import 'package:shop/types/products.dart';`
+  `import 'package:shop/types/inventory.dart';`
+
+Public symbols:
+
+- `class InventoryService`
+  - `final Store _store;`
+  - `int _tokenCounter = 0;`   (instance-private; not reset by Store.restore)
+  - `InventoryService(this._store);`
+
+  - `Product registerProduct({required String sku, required String name, required double price})`
+    Body:
+      - if `_store.products.containsKey(sku)`
+          → `throw ConflictError('product $sku already exists');`
+      - `final p = Product(sku: sku, name: name, price: price);`
+        (Product constructor enforces price > 0, name/sku non-empty.)
+      - `_store.products[sku] = p;`
+      - `_store.stock[sku] = StockLevel(sku: sku);`  (zeroed)
+      - `return p;`
+
+  - `Product getProduct(String sku)`
+    Body:
+      - `final p = _store.products[sku];`
+      - `if (p == null) throw NotFoundError('product $sku not found');`
+      - `return p;`
+
+  - `StockLevel stockOf(String sku)`
+    Body:
+      - `final s = _store.stock[sku];`
+      - `if (s == null) throw NotFoundError('stock for $sku not found');`
+      - `return s;`
+
+  - `void addStock(String sku, int qty)`
+    Body:
+      - `if (qty <= 0) throw ValidationError('qty must be > 0');`
+      - `final s = stockOf(sku);`  (raises NotFoundError if sku unknown)
+      - `s.onHand += qty;`
+
+  - `ReservationToken reserve(String orderId, String sku, int quantity)`
+    Body:
+      - `if (quantity <= 0) throw ValidationError('quantity must be > 0');`
+      - `final s = stockOf(sku);`
+      - `if (s.available < quantity) throw InsufficientStockError('insufficient stock for $sku: have ${s.available}, want $quantity');`
+      - `s.reserved += quantity;`
+      - `_tokenCounter++;`
+      - `final tokenId = 'rsv-' + _tokenCounter.toString().padLeft(6, '0');`
+      - `final tok = ReservationToken(tokenId: tokenId, orderId: orderId, sku: sku, quantity: quantity);`
+      - `_store.reservations[tokenId] = tok;`
+      - `return tok;`
+
+  - `void commit(String tokenId)`
+    Body:
+      - `final tok = _store.reservations[tokenId];`
+      - `if (tok == null) throw NotFoundError('reservation $tokenId not found');`
+      - `if (!tok.isOpen) throw ReservationError('reservation $tokenId already closed');`
+      - `final s = stockOf(tok.sku);`
+      - `s.onHand   -= tok.quantity;`
+      - `s.reserved -= tok.quantity;`
+      - `tok.committed = true;`
+
+  - `void release(String tokenId)`
+    Body:
+      - `final tok = _store.reservations[tokenId];`
+      - `if (tok == null) throw NotFoundError('reservation $tokenId not found');`
+      - `if (!tok.isOpen) throw ReservationError('reservation $tokenId already closed');`
+      - `final s = stockOf(tok.sku);`
+      - `s.reserved -= tok.quantity;`
+      - `tok.released = true;`
+
+```dart-contract
+class InventoryService {
+  final Store _store;
+  int _tokenCounter;
+  InventoryService(this._store);
+  Product registerProduct({
+    required String sku,
+    required String name,
+    required double price,
+  }) => throw UnimplementedError();
+  Product getProduct(String sku) => throw UnimplementedError();
+  StockLevel stockOf(String sku) => throw UnimplementedError();
+  void addStock(String sku, int qty) => throw UnimplementedError();
+  ReservationToken reserve(String orderId, String sku, int quantity) =>
+      throw UnimplementedError();
+  void commit(String tokenId) => throw UnimplementedError();
+  void release(String tokenId) => throw UnimplementedError();
+}
+```
+
+================================================================
+### lib/services/order_service.dart
+================================================================
+
+Imports:
+  `import 'package:shop/errors.dart';`
+  `import 'package:shop/persistence.dart';`
+  `import 'package:shop/types/inventory.dart';`
+  `import 'package:shop/types/orders.dart';`
+  `import 'package:shop/services/customer_service.dart';`
+  `import 'package:shop/services/inventory_service.dart';`
+
+Public symbols:
+
+- `class OrderService`
+  - `final Store _store;`
+  - `final CustomerService _customers;`
+  - `final InventoryService _inventory;`
+  - `int _orderCounter = 0;`
+  - `OrderService(this._store, this._customers, this._inventory);`
+
+  - `Order place({required String customerId, required List<({String sku, int quantity})> lines})`
+    Body:
+      - `_customers.get(customerId);`  (raises NotFoundError if unknown)
+      - `if (lines.isEmpty) throw ValidationError('lines must be non-empty');`
+      - PRE-VALIDATE every sku exists BEFORE counter advances (so a bad
+        sku doesn't burn an order id):
+        `for (final line in lines) { _inventory.getProduct(line.sku); }`
+      - `_orderCounter++;`
+      - `final orderId = 'ord-' + _orderCounter.toString().padLeft(6, '0');`
+      - Reserve stock for each line. On any failure mid-loop, release
+        all already-made reservations from this call and rethrow:
+        ```
+        final tokens = <ReservationToken>[];
+        final items  = <Item>[];
+        try {
+          for (final line in lines) {
+            final tok = _inventory.reserve(orderId, line.sku, line.quantity);
+            tokens.add(tok);
+            final p = _inventory.getProduct(line.sku);
+            items.add(Item(
+              sku: p.sku,
+              name: p.name,
+              unitPrice: p.price,
+              quantity: line.quantity,
+            ));
+          }
+        } catch (e) {
+          for (final tok in tokens) {
+            if (tok.isOpen) _inventory.release(tok.tokenId);
+          }
+          rethrow;
+        }
+        ```
+      - Build the order and seed history:
+        ```
+        final order = Order(
+          id: orderId,
+          customerId: customerId,
+          items: items,
+          status: OrderStatus.newly,
+          reservationTokens: tokens.map((t) => t.tokenId).toList(),
+        );
+        order.history.add(Transition(
+          fromStatus: null,
+          toStatus: OrderStatus.newly,
+          timestamp: DateTime.now(),
+        ));
+        _store.orders[orderId] = order;
+        return order;
+        ```
+
+  - `Order get(String orderId)`
+    Body:
+      - `final o = _store.orders[orderId];`
+      - `if (o == null) throw NotFoundError('order $orderId not found');`
+      - `return o;`
+
+  - `void markPaid(String orderId)`
+    Body:
+      - `final o = get(orderId);`
+      - `if (o.status != OrderStatus.newly) throw InvalidTransitionError('cannot mark paid from ${o.status}');`
+      - `_transition(o, OrderStatus.paid);`
+
+  - `void ship(String orderId)`
+    Body:
+      - `final o = get(orderId);`
+      - `if (o.status != OrderStatus.paid) throw InvalidTransitionError('cannot ship from ${o.status}');`
+      - `for (final tokenId in o.reservationTokens) { _inventory.commit(tokenId); }`
+      - `_transition(o, OrderStatus.shipped);`
+
+  - `void deliver(String orderId)`
+    Body:
+      - `final o = get(orderId);`
+      - `if (o.status != OrderStatus.shipped) throw InvalidTransitionError('cannot deliver from ${o.status}');`
+      - `_transition(o, OrderStatus.delivered);`
+
+  - `void cancel(String orderId)`
+    Body:
+      - `final o = get(orderId);`
+      - `if (o.status != OrderStatus.newly && o.status != OrderStatus.paid) throw InvalidTransitionError('cannot cancel from ${o.status}');`
+      - For each tokenId in `o.reservationTokens`: look up the live
+        token in `_store.reservations`; if it exists AND `isOpen`,
+        call `_inventory.release(tokenId)`. (This skips already-closed
+        tokens — defensive, though in `newly`/`paid` they should all
+        still be open.)
+      - `_transition(o, OrderStatus.cancelled);`
+
+  - PRIVATE helper (not in contract block; described here):
+    `void _transition(Order o, OrderStatus to)` — body:
+      ```
+      final from = o.status;
+      o.status = to;
+      o.history.add(Transition(
+        fromStatus: from,
+        toStatus: to,
+        timestamp: DateTime.now(),
+      ));
+      ```
+
+```dart-contract
+class OrderService {
+  final Store _store;
+  final CustomerService _customers;
+  final InventoryService _inventory;
+  int _orderCounter;
+  OrderService(this._store, this._customers, this._inventory);
+  Order place({
+    required String customerId,
+    required List<({String sku, int quantity})> lines,
+  }) => throw UnimplementedError();
+  Order get(String orderId) => throw UnimplementedError();
+  void markPaid(String orderId) => throw UnimplementedError();
+  void ship(String orderId) => throw UnimplementedError();
+  void deliver(String orderId) => throw UnimplementedError();
+  void cancel(String orderId) => throw UnimplementedError();
+}
+```
+```
