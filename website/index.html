@@ -4,11 +4,16 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Loom — structured memory for AI-assisted coding</title>
-  <meta name="description" content="A semantic requirements traceability layer for AI coding agents. Validated through 350+ A/B trials." />
+  <meta name="description" content="A semantic requirements traceability layer for AI coding agents. Validated through 490+ A/B trials across Python, Dart, and C++." />
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png?v=9" />
+  <link rel="icon" type="image/png" sizes="96x96" href="favicon-96.png?v=9" />
+  <link rel="icon" type="image/png" sizes="192x192" href="favicon-192.png?v=9" />
+  <link rel="icon" type="image/x-icon" href="favicon.ico?v=9" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png?v=9" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Press+Start+2P&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=9" />
 </head>
 <body>
   <canvas id="bg" class="bg-canvas" aria-hidden="true"></canvas>
@@ -41,7 +46,7 @@
         <p class="lede">
           Loom records <em>what</em> your codebase does, <em>why</em> it does it that way,
           and <em>how</em> the pieces connect — then surfaces that context to AI agents at the
-          moment they're about to make a change. Validated through <a class="claim-link" data-claim="trial-count"><strong>350+ A/B trials</strong></a>
+          moment they're about to make a change. Validated through <a class="claim-link" data-claim="trial-count"><strong>490+ A/B trials</strong></a>
           across the use cases that matter.
         </p>
         <div class="hero-cta">
@@ -55,7 +60,7 @@
       <div class="panel-titlebar">
         <span class="panel-id">A</span>
         <span class="panel-name">what_we_proved.dat</span>
-        <span class="panel-status">[ N=350+ ]</span>
+        <span class="panel-status">[ N=490+ ]</span>
       </div>
       <div class="panel-body container">
       <p class="eyebrow">What we proved</p>
@@ -183,7 +188,7 @@
       </div>
       <div class="panel-body container">
       <p class="eyebrow">How it works</p>
-      <h2>Three primitives. One workflow.</h2>
+      <h2>Five primitives. One workflow.</h2>
 
       <div class="grid-2">
         <div data-step="STEP 01">
@@ -218,6 +223,18 @@
             model — frontier-quality results at local-model cost.
           </p>
         </div>
+        <div data-step="STEP 05">
+          <h3>Contract</h3>
+          <p>
+            For multi-file work, your Claude session writes a per-file
+            <code>dart-contract</code> (or equivalent) block — declaration-only signatures
+            that lock in the public API. <code>loom spec-contract</code> persists each
+            block; <code>loom_exec</code> uses it as a hard binding for the local executor.
+            On a missing-symbol failure, the structured event surfaces back to your session
+            so you amend the contract and retry. Architect-level decisions stay in your
+            conversation; implementer-level grunt work goes to qwen.
+          </p>
+        </div>
       </div>
 
       <pre class="code-block"><code><span class="dim"># capture a decision and its why</span>
@@ -229,6 +246,10 @@ $ loom link app/services.py --req REQ-abc123
 
 <span class="dim"># the hook now fires automatically before any edit to services.py</span>
 <span class="dim"># the agent sees the rule + rationale and complies</span>
+
+<span class="dim"># for multi-file generation: pin the public API per file, then dispatch</span>
+$ loom spec-contract SPEC-abc lib/types/orders.dart --from-file orders.contract
+$ <span class="kw">LOOM_EXEC_CONTRACT</span>=1 loom_exec --next --loop --model qwen3.5:latest
 </code></pre>
       </div>
     </section>
@@ -237,14 +258,14 @@ $ loom link app/services.py --req REQ-abc123
       <div class="panel-titlebar">
         <span class="panel-id">D</span>
         <span class="panel-name">findings.log</span>
-        <span class="panel-status">[ N=350+ ]</span>
+        <span class="panel-status">[ N=490+ ]</span>
       </div>
       <div class="panel-body container">
       <p class="eyebrow">The data</p>
       <h2>Honest results, including what didn't work.</h2>
 
       <p class="lede">
-        Across seven phases of A/B experiments — <strong>350+ trials, 0 errors</strong> — we
+        Across seven phases of A/B experiments — <strong>490+ trials, 0 errors</strong> — we
         measured Loom's claims directly against baselines. Findings published as committed
         markdown, regardless of direction.
       </p>
@@ -266,8 +287,8 @@ $ loom link app/services.py --req REQ-abc123
           </tr>
           <tr class="claim-link" data-claim="phase-C">
             <td class="mono">C</td>
-            <td>Multi-file Dart, asymmetric pipeline</td>
-            <td><strong>4/5 (80%)</strong> with qwen2.5-coder:32b · 2/5 (40%) with qwen3.5 — executor-sensitive</td>
+            <td>Multi-file + cross-language pipeline</td>
+            <td>3-file Dart: <strong>40% → 100%</strong> after Tier 1+2 (retry+deps+temp ramp+escalation). C++ single-header: <strong>5/5 (100%)</strong> with qwen2.5-coder:32b. 9-file Dart: complexity ceiling — qwen3.5 saturates regardless of orchestration.</td>
           </tr>
           <tr class="claim-link" data-claim="phase-E">
             <td class="mono">E</td>
@@ -402,8 +423,8 @@ $ python3 scripts/loom doctor</code></pre>
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
-  <script src="bg.js?v=7"></script>
-  <script src="claims.js?v=7"></script>
-  <script src="claim-modal.js?v=7"></script>
+  <script src="bg.js?v=9"></script>
+  <script src="claims.js?v=9"></script>
+  <script src="claim-modal.js?v=9"></script>
 </body>
 </html>
