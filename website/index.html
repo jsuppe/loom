@@ -7,10 +7,11 @@
   <meta name="description" content="A semantic requirements traceability layer for AI coding agents. Validated through 350+ A/B trials." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Press+Start+2P&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body>
+  <canvas id="bg" class="bg-canvas" aria-hidden="true"></canvas>
   <header class="site-header">
     <div class="container">
       <div class="brand">
@@ -22,44 +23,58 @@
         <a href="#explained-simply">ELI5</a>
         <a href="#how-it-works">How</a>
         <a href="#data">Data</a>
-        <a href="https://github.com/anthropics/" class="nav-repo">Repo →</a>
+        <a href="https://github.com/jsuppe/loom" class="nav-repo">Repo →</a>
       </nav>
     </div>
   </header>
 
   <main>
-    <section class="hero container">
-      <p class="eyebrow">Structured memory for AI coding agents</p>
-      <h1>The notes your codebase keeps for the AI <em>before</em> it edits.</h1>
-      <p class="lede">
-        Loom records <em>what</em> your codebase does, <em>why</em> it does it that way,
-        and <em>how</em> the pieces connect — then surfaces that context to AI agents at the
-        moment they're about to make a change. Validated through <strong>350+ A/B trials</strong>
-        across the four use cases that matter.
-      </p>
-      <div class="hero-cta">
-        <a class="cta primary" href="#what-it-does">See what we measured</a>
-        <a class="cta ghost" href="#explained-simply">Explain it like I'm five</a>
+    <section class="hero panel">
+      <div class="panel-titlebar">
+        <span class="panel-id">000</span>
+        <span class="panel-name">root.loom</span>
+        <span class="panel-status">[ ACTIVE ]</span>
+      </div>
+      <div class="panel-body container">
+        <p class="eyebrow">Structured memory for AI coding agents</p>
+        <h1>The notes your codebase keeps for the AI <em>before</em> it edits.</h1>
+        <p class="lede">
+          Loom records <em>what</em> your codebase does, <em>why</em> it does it that way,
+          and <em>how</em> the pieces connect — then surfaces that context to AI agents at the
+          moment they're about to make a change. Validated through <a class="claim-link" data-claim="trial-count"><strong>350+ A/B trials</strong></a>
+          across the use cases that matter.
+        </p>
+        <div class="hero-cta">
+          <a class="cta primary" href="#what-it-does">See what we measured</a>
+          <a class="cta ghost" href="#explained-simply">Explain it like I'm five</a>
+        </div>
       </div>
     </section>
 
-    <section id="what-it-does" class="section container">
+    <section id="what-it-does" class="section panel">
+      <div class="panel-titlebar">
+        <span class="panel-id">A</span>
+        <span class="panel-name">what_we_proved.dat</span>
+        <span class="panel-status">[ N=350+ ]</span>
+      </div>
+      <div class="panel-body container">
       <p class="eyebrow">What we proved</p>
       <h2>Three measured wins.<br/><span class="muted">No vibes, no demos. Real A/B data.</span></h2>
 
       <div class="cards">
-        <article class="card">
-          <div class="card-number">10–16×</div>
+        <article class="card claim-link" data-claim="cost-15x">
+          <div class="card-number">~8×</div>
           <div class="card-label">cheaper at parity quality</div>
           <p>
-            With Loom's atomic-task pipeline, an expensive cloud model (Opus) writes a detailed spec
-            once; a free local model (qwen3.5) executes it. <strong>Parity quality on hidden test
-            suites</strong>, 10–16× lower cost, 2× faster wall-clock vs frontier-only.
+            With Loom's atomic-task pipeline, a cloud model (Opus) writes a detailed spec once;
+            a free local model (qwen3.5) executes it. <strong>Parity quality on hidden test
+            suites</strong>; ~8× lower cost, ~2× faster wall-clock vs frontier-only iterating in-session.
           </p>
-          <div class="card-foot mono">benchmarks: state-machine, python-queue · N=10</div>
+          <div class="card-calc mono">N=20 today: $1.78 / ($0.226 + $0.002) = 7.81× (state-machine, matched-pricing) · prior N=5: 15.7× / 10× was real but pricing-day-dependent — see breakdown</div>
+          <div class="card-foot mono">benchmarks: state-machine, python-queue · N=20 each · click for full audit incl. Apr 24/26 pricing shift</div>
         </article>
 
-        <article class="card">
+        <article class="card claim-link" data-claim="hook-93pp">
           <div class="card-number">+60–93<span class="card-unit">pp</span></div>
           <div class="card-label">constraint-compliance lift</div>
           <p>
@@ -67,23 +82,32 @@
             Sonnet jumps from <strong>7% to 100%</strong> compliance on codebase-specific rules.
             Haiku jumps from 40% to 100%. Cents per edit.
           </p>
-          <div class="card-foot mono">3 scenarios · N=15 per cell · across model tiers</div>
+          <div class="card-calc mono">Sonnet 1/15 → 15/15 (+93pp) · Haiku 6/15 → 15/15 (+60pp) · Opus saturated at 100%</div>
+          <div class="card-foot mono">3 scenarios · N=15 per cell · across model tiers · click for full derivation</div>
         </article>
 
-        <article class="card">
+        <article class="card claim-link" data-claim="citation-100">
           <div class="card-number">100<span class="card-unit">%</span></div>
           <div class="card-label">rationale-citation rate</div>
           <p>
             When you record <em>why</em> a rule exists, the agent doesn't just follow it — it cites
-            the reason back to you in 100% of trials. Without rationale, citation is 7%.
+            the reason back to you in 100% of trials. Without rationale, citation is 0% (audit-strict).
             Same byte count, only the content matters.
           </p>
-          <div class="card-foot mono">cross-session experiment · 4 cells · placebo-controlled</div>
+          <div class="card-calc mono">Haiku rat 100% citation vs 7% baseline · Sonnet rat 93% vs 13% baseline · effect transfers across model tiers</div>
+          <div class="card-foot mono">cross-session experiment · 4 cells · placebo-controlled · click for full derivation</div>
         </article>
+      </div>
       </div>
     </section>
 
-    <section id="explained-simply" class="section container">
+    <section id="explained-simply" class="section panel">
+      <div class="panel-titlebar">
+        <span class="panel-id">B</span>
+        <span class="panel-name">eli5.txt</span>
+        <span class="panel-status">[ PLAIN ]</span>
+      </div>
+      <div class="panel-body container">
       <p class="eyebrow">Explain it like I'm five</p>
       <h2>The three things Loom does, in plain language.</h2>
 
@@ -148,14 +172,21 @@
           </p>
         </article>
       </div>
+      </div>
     </section>
 
-    <section id="how-it-works" class="section container">
+    <section id="how-it-works" class="section panel">
+      <div class="panel-titlebar">
+        <span class="panel-id">C</span>
+        <span class="panel-name">how_it_works.spec</span>
+        <span class="panel-status">[ ARCH ]</span>
+      </div>
+      <div class="panel-body container">
       <p class="eyebrow">How it works</p>
       <h2>Three primitives. One workflow.</h2>
 
       <div class="grid-2">
-        <div>
+        <div data-step="STEP 01">
           <h3>Capture</h3>
           <p>
             Every decision becomes a <code>Requirement</code> with structured metadata:
@@ -163,7 +194,7 @@
             into a vector database keyed to your project.
           </p>
         </div>
-        <div>
+        <div data-step="STEP 02">
           <h3>Link</h3>
           <p>
             <code>loom link</code> attaches files to the requirements they implement. The
@@ -171,7 +202,7 @@
             stays specific.
           </p>
         </div>
-        <div>
+        <div data-step="STEP 03">
           <h3>Surface</h3>
           <p>
             A <code>PreToolUse</code> hook fires before every Edit / Write the agent makes.
@@ -179,7 +210,7 @@
             system-reminder. Optionally hard-blocks on drift.
           </p>
         </div>
-        <div>
+        <div data-step="STEP 04">
           <h3>Decompose</h3>
           <p>
             For greenfield work, <code>loom decompose</code> turns a spec into atomic tasks
@@ -199,9 +230,16 @@ $ loom link app/services.py --req REQ-abc123
 <span class="dim"># the hook now fires automatically before any edit to services.py</span>
 <span class="dim"># the agent sees the rule + rationale and complies</span>
 </code></pre>
+      </div>
     </section>
 
-    <section id="data" class="section container">
+    <section id="data" class="section panel">
+      <div class="panel-titlebar">
+        <span class="panel-id">D</span>
+        <span class="panel-name">findings.log</span>
+        <span class="panel-status">[ N=350+ ]</span>
+      </div>
+      <div class="panel-body container">
       <p class="eyebrow">The data</p>
       <h2>Honest results, including what didn't work.</h2>
 
@@ -216,35 +254,40 @@ $ loom link app/services.py --req REQ-abc123
           <tr><th>Phase</th><th>What we tested</th><th>Result</th></tr>
         </thead>
         <tbody>
-          <tr>
+          <tr class="claim-link" data-claim="phase-AB">
             <td class="mono">A / B</td>
             <td>Loom-as-tools, in-session</td>
             <td class="muted">Bounded cost overhead, no benefit on saturated benchmarks. Honest null.</td>
           </tr>
-          <tr>
+          <tr class="claim-link" data-claim="phase-D">
             <td class="mono">D</td>
             <td>Asymmetric pipeline (Opus plans + qwen executes)</td>
-            <td><strong>15.7× cheaper</strong> (state-machine), 10× (python-queue), parity quality</td>
+            <td><strong>~8× cheaper</strong> at N=20 matched-pricing (was 15.7× at N=5 cheaper-day Opus), parity quality</td>
           </tr>
-          <tr>
+          <tr class="claim-link" data-claim="phase-C">
+            <td class="mono">C</td>
+            <td>Multi-file Dart, asymmetric pipeline</td>
+            <td><strong>4/5 (80%)</strong> with qwen2.5-coder:32b · 2/5 (40%) with qwen3.5 — executor-sensitive</td>
+          </tr>
+          <tr class="claim-link" data-claim="phase-E">
             <td class="mono">E</td>
             <td>Pre-edit hook on vs off</td>
             <td><strong>+93 pp Sonnet, +60 pp Haiku, 0 pp Opus</strong></td>
           </tr>
-          <tr>
+          <tr class="claim-link" data-claim="phase-Escale">
             <td class="mono">E.scale</td>
             <td>500-file synthetic project</td>
             <td>Constant-time hook latency (~800 ms floor), compliance holds</td>
           </tr>
-          <tr>
+          <tr class="claim-link" data-claim="phase-F">
             <td class="mono">F</td>
             <td>File-content drift</td>
             <td>Stored-but-never-read gap closed; end-to-end verified</td>
           </tr>
-          <tr>
+          <tr class="claim-link" data-claim="phase-G">
             <td class="mono">G</td>
             <td>Cross-session rationale memory</td>
-            <td><strong>100% citation rate</strong> with rationale, 7% without (placebo-controlled)</td>
+            <td><strong>100% citation rate</strong> with rationale, 0% strict-regex baseline (placebo-controlled)</td>
           </tr>
         </tbody>
       </table>
@@ -255,13 +298,20 @@ $ loom link app/services.py --req REQ-abc123
         rationale surfacing — all fixed inline), and every caveat. The full record is in
         <code>experiments/bakeoff/FINDINGS-*.md</code> in the repo.
       </p>
+      </div>
     </section>
 
-    <section class="section container cta-section">
+    <section class="section panel cta-section">
+      <div class="panel-titlebar">
+        <span class="panel-id">E</span>
+        <span class="panel-name">install.sh</span>
+        <span class="panel-status">[ START ]</span>
+      </div>
+      <div class="panel-body container">
       <p class="eyebrow">Get started</p>
       <h2>Loom runs as a CLI, an OpenClaw skill, or a Claude Code hook.</h2>
       <pre class="code-block"><code><span class="dim"># install</span>
-$ git clone https://github.com/anthropics/loom &amp;&amp; <span class="kw">cd</span> loom
+$ git clone https://github.com/jsuppe/loom &amp;&amp; <span class="kw">cd</span> loom
 $ pip install chromadb pyyaml pytest
 
 <span class="dim"># pull the embedding model</span>
@@ -270,6 +320,7 @@ $ ollama pull nomic-embed-text
 <span class="dim"># try it</span>
 $ <span class="kw">echo</span> <span class="str">"REQ: behavior | confirm before deletion"</span> | python3 scripts/loom extract
 $ python3 scripts/loom doctor</code></pre>
+      </div>
     </section>
   </main>
 
@@ -286,15 +337,15 @@ $ python3 scripts/loom doctor</code></pre>
         <div>
           <h4>Source</h4>
           <ul>
-            <li><a href="https://github.com/anthropics/loom">GitHub</a></li>
-            <li><a href="https://github.com/anthropics/loom/tree/main/experiments/bakeoff">Bakeoff data</a></li>
+            <li><a href="https://github.com/jsuppe/loom">GitHub</a></li>
+            <li><a href="https://github.com/jsuppe/loom/tree/main/experiments/bakeoff">Bakeoff data</a></li>
           </ul>
         </div>
         <div>
           <h4>Docs</h4>
           <ul>
-            <li><a href="https://github.com/anthropics/loom/blob/main/SKILL.md">SKILL.md</a></li>
-            <li><a href="https://github.com/anthropics/loom/blob/main/CLAUDE.md">CLAUDE.md</a></li>
+            <li><a href="https://github.com/jsuppe/loom/blob/main/SKILL.md">SKILL.md</a></li>
+            <li><a href="https://github.com/jsuppe/loom/blob/main/CLAUDE.md">CLAUDE.md</a></li>
           </ul>
         </div>
       </div>
@@ -304,5 +355,55 @@ $ python3 scripts/loom doctor</code></pre>
       </p>
     </div>
   </footer>
+
+  <!-- Claim detail modal — populated dynamically by claim-modal.js -->
+  <div id="claim-modal" class="claim-modal" hidden aria-hidden="true">
+    <div class="claim-modal-backdrop" data-modal-close></div>
+    <article class="claim-modal-panel" role="dialog" aria-modal="true" aria-labelledby="claim-modal-title">
+      <header class="claim-modal-titlebar">
+        <span class="panel-id" id="claim-modal-phase">—</span>
+        <span class="panel-name" id="claim-modal-title">—</span>
+        <span class="panel-status" id="claim-modal-status">—</span>
+        <button type="button" class="claim-modal-close" data-modal-close aria-label="Close">[ X ]</button>
+      </header>
+      <div class="claim-modal-body">
+        <p class="claim-modal-headline" id="claim-modal-headline"></p>
+
+        <section class="claim-section">
+          <h4>What we measured</h4>
+          <ul id="claim-modal-what"></ul>
+        </section>
+
+        <section class="claim-section">
+          <h4>Calculations</h4>
+          <ul id="claim-modal-calculations" class="mono claim-calculations"></ul>
+        </section>
+
+        <section class="claim-section">
+          <h4>Numbers</h4>
+          <ul id="claim-modal-numbers"></ul>
+        </section>
+
+        <section class="claim-section">
+          <h4>What was held constant</h4>
+          <ul id="claim-modal-constraints"></ul>
+        </section>
+
+        <section class="claim-section">
+          <h4>Limitations / what this did NOT prove</h4>
+          <ul id="claim-modal-limitations"></ul>
+        </section>
+
+        <footer class="claim-modal-footer">
+          <a id="claim-modal-repo" class="cta ghost" target="_blank" rel="noopener">View raw FINDINGS in repo →</a>
+        </footer>
+      </div>
+    </article>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+  <script src="bg.js?v=7"></script>
+  <script src="claims.js?v=7"></script>
+  <script src="claim-modal.js?v=7"></script>
 </body>
 </html>
