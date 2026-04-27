@@ -2824,6 +2824,8 @@ def task_build_prompt(
     task_id: str,
     target_dir: Path | str | None = None,
     runner: "Any | None" = None,
+    available_deps: str | None = None,
+    retry_context: str | None = None,
 ) -> str:
     """Assemble the executor prompt on demand from current store state.
 
@@ -2945,41 +2947,69 @@ def task_build_prompt(
             parts.append("```")
             parts.append("")
 
+    # Phase-C Tier 1 #2: pre-pinned dependency context. Tells the executor
+    # exactly what libraries are available so it does not invent missing ones
+    # (e.g. qwen3.5 wrote `extends Equatable` for Dart when the package
+    # wasn't in pubspec.yaml — Phase C v2 failure mode).
+    if available_deps:
+        parts.append("## Available dependencies\n")
+        parts.append(available_deps)
+        parts.append("")
+
     # Output contract depends on apply_mode. Append-mode (Python) is small
     # diffs; replace-mode (Dart/TS) is whole-file, must repeat unchanged code.
+    # Phase-C Tier 1 #3: tighter output discipline. The previous contract
+    # was too gentle — qwen sometimes produced no code block (loom_exec
+    # then fails to extract anything) or wrapped code in a wrong fence.
+    # Now we make the parsing rule explicit and warn that it's regex-based.
     if runner.apply_mode == "replace":
         first_file = task.files_to_modify[0] if task.files_to_modify else "<target>"
         contract = (
-            f"## Output contract\n"
-            f"Reply with ONE {runner.language} code block "
-            f"(```{runner.fence} ... ```) containing the **entire new file "
-            f"content** for `{first_file}`. You MUST include all existing "
-            f"code you want to keep — this file will be OVERWRITTEN with "
-            f"your output. Do not include prose outside the code block.\n\n"
-            f"If the task is too large or mixes concerns, reply with "
-            f"`TASK_REJECT: <reason>` and stop.\n"
-            f"If you need information not provided, reply with "
-            f"`NEED_CONTEXT: <what>` and stop.\n"
-            f"When complete, begin your final message (after the code block) "
-            f"with `DONE: <one-line summary>`."
+            f"## Output contract — STRICT\n"
+            f"Your reply MUST contain exactly ONE fenced code block in the\n"
+            f"form:\n"
+            f"```{runner.fence}\n"
+            f"<the COMPLETE new content of `{first_file}`>\n"
+            f"```\n\n"
+            f"This file will be OVERWRITTEN with your output verbatim. Include\n"
+            f"all code you want to keep. The harness extracts your output\n"
+            f"with regex `' ```{runner.fence}\\n(.*?)\\n```'` — if no match,\n"
+            f"your task FAILS automatically. Do not put prose outside the\n"
+            f"fence.\n\n"
+            f"If the task is too large or mixes concerns, reply with\n"
+            f"`TASK_REJECT: <reason>` (no code block) and stop.\n"
+            f"If you need information not provided, reply with\n"
+            f"`NEED_CONTEXT: <what>` (no code block) and stop."
         )
     else:
         contract = (
-            f"## Output contract\n"
-            f"Reply with ONE {runner.language} code block "
-            f"(```{runner.fence} ... ```) containing your changes. The model "
-            f"output is APPENDED to the end of the target file, so redefine "
-            f"functions/methods as needed (last definition wins). Do not "
-            f"include unchanged code from the files above. Do not include "
-            f"prose outside the code block.\n\n"
-            f"If the task is too large or mixes concerns, reply with "
-            f"`TASK_REJECT: <reason>` and stop.\n"
-            f"If you need information not provided, reply with "
-            f"`NEED_CONTEXT: <what>` and stop.\n"
-            f"When complete, begin your final message (after the code block) "
-            f"with `DONE: <one-line summary>`."
+            f"## Output contract — STRICT\n"
+            f"Your reply MUST contain exactly ONE fenced code block in the\n"
+            f"form:\n"
+            f"```{runner.fence}\n"
+            f"<your additions / replacements>\n"
+            f"```\n\n"
+            f"Your code block is APPENDED to the end of the target file —\n"
+            f"redefine functions/methods as needed (last definition wins).\n"
+            f"Do NOT include unchanged code from the files above. The\n"
+            f"harness extracts your output with regex; missing fence = task\n"
+            f"FAILS. No prose outside the fence.\n\n"
+            f"If the task is too large or mixes concerns, reply with\n"
+            f"`TASK_REJECT: <reason>` (no code block) and stop.\n"
+            f"If you need information not provided, reply with\n"
+            f"`NEED_CONTEXT: <what>` (no code block) and stop."
         )
     parts.append(contract)
+
+    # Phase-C Tier 1 #1: retry-with-error-feedback context. When a previous
+    # attempt failed grading, the caller assembles a retry_context with the
+    # prior output + the test/compile error, and we splice it in here. This
+    # gives the executor a chance to self-correct rather than the chain
+    # dying on first failure.
+    if retry_context:
+        parts.append("")
+        parts.append("## Previous attempt failed — fix it")
+        parts.append(retry_context)
 
     return "\n".join(parts)
 

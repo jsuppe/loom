@@ -100,14 +100,19 @@ def get_project_name() -> str:
     return "default"
 
 
-def call_ollama(model: str, prompt: str, timeout: int = 600) -> dict:
-    """Single-turn Ollama chat. Returns content + token counts + elapsed."""
+def call_ollama(model: str, prompt: str, timeout: int = 600,
+                temperature: float = 0.0) -> dict:
+    """Single-turn Ollama chat. Returns content + token counts + elapsed.
+
+    Tier 2 — temperature can be ramped across retry attempts so the
+    model breaks out of deterministic-bad-design loops.
+    """
     payload = json.dumps({
         "model": model,
         "stream": False,
         "think": False,
         "messages": [{"role": "user", "content": prompt}],
-        "options": {"temperature": 0.0, "num_predict": 6000},
+        "options": {"temperature": float(temperature), "num_predict": 6000},
     }).encode()
     req = urllib.request.Request(
         f"{OLLAMA_URL}/api/chat",
@@ -125,6 +130,98 @@ def call_ollama(model: str, prompt: str, timeout: int = 600) -> dict:
         "input_tokens": body.get("prompt_eval_count", 0),
         "output_tokens": body.get("eval_count", 0),
     }
+
+
+def detect_dependencies(target_dir: Path) -> str:
+    """Detect language manifest files in the target dir and return a
+    short description of what packages are available.
+
+    Tier 1 #2 — Phase C revealed qwen3.5 inventing dependencies that
+    don't exist in the workspace (e.g. `extends Equatable` with no
+    `equatable` in pubspec.yaml). Surfacing the actual deps in the
+    prompt closes that failure mode.
+    """
+    target_dir = Path(target_dir)
+    sections: list[str] = []
+    sections.append(
+        "Use ONLY the standard library and the dependencies listed below. "
+        "Do NOT import or `extends`/`implements` packages not listed here.\n"
+    )
+
+    pubspec = target_dir / "pubspec.yaml"
+    if pubspec.exists():
+        sections.append("### pubspec.yaml")
+        sections.append("```yaml")
+        sections.append(pubspec.read_text(encoding="utf-8").strip())
+        sections.append("```")
+
+    pkg_json = target_dir / "package.json"
+    if pkg_json.exists():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+            deps = {}
+            for k in ("dependencies", "devDependencies", "peerDependencies"):
+                deps.update(pkg.get(k) or {})
+            if deps:
+                sections.append("### package.json dependencies")
+                sections.append("```json")
+                sections.append(json.dumps(deps, indent=2))
+                sections.append("```")
+        except Exception:
+            pass
+
+    pyproject = target_dir / "pyproject.toml"
+    if pyproject.exists():
+        sections.append("### pyproject.toml")
+        sections.append("```toml")
+        sections.append(pyproject.read_text(encoding="utf-8").strip())
+        sections.append("```")
+
+    requirements = target_dir / "requirements.txt"
+    if requirements.exists():
+        sections.append("### requirements.txt")
+        sections.append("```")
+        sections.append(requirements.read_text(encoding="utf-8").strip())
+        sections.append("```")
+
+    cargo = target_dir / "Cargo.toml"
+    if cargo.exists():
+        sections.append("### Cargo.toml")
+        sections.append("```toml")
+        sections.append(cargo.read_text(encoding="utf-8").strip())
+        sections.append("```")
+
+    if len(sections) == 1:
+        # No manifest files found. Emit a generic stdlib-only constraint.
+        sections.append(
+            "(No language manifest detected — assume STANDARD LIBRARY ONLY.)"
+        )
+    return "\n".join(sections)
+
+
+def build_retry_context(
+    failure_outcome: str,
+    prior_output: str,
+    error_tail: str,
+    attempt_number: int,
+) -> str:
+    """Tier 1 #1 — assemble the retry hint shown to the executor on
+    a failed attempt. Keeps a tight summary of what went wrong so the
+    executor can self-correct.
+    """
+    return (
+        f"This is RETRY ATTEMPT #{attempt_number}.\n\n"
+        f"Your previous output was REJECTED with outcome `{failure_outcome}`.\n\n"
+        f"### Your previous code block\n"
+        f"(truncated to last 2000 chars)\n"
+        f"```\n{prior_output[-2000:]}\n```\n\n"
+        f"### Error tail from the grader\n"
+        f"```\n{error_tail[-2000:] if error_tail else '(no detail)'}\n```\n\n"
+        f"Read the error carefully, FIX what is broken, and emit the\n"
+        f"corrected file content per the output contract above. Common\n"
+        f"failure modes: missing imports, invalid type names, depending\n"
+        f"on packages not in the manifest, fence-formatting errors."
+    )
 
 
 def extract_code(content: str, fence: str = "python") -> str | None:
@@ -256,10 +353,16 @@ def execute_task(
           f"title={task['title']!r}")
     print(f"[exec] target_dir: {target_dir}  runner: {runner.name} ({runner.apply_mode})")
 
+    # Tier 1 #2 — detect available dependencies once per task.
+    available_deps = detect_dependencies(target_dir)
+
+    # Build the initial prompt (no retry context yet).
     prompt = services.task_build_prompt(
         store, task_id, target_dir=target_dir, runner=runner,
+        available_deps=available_deps,
     )
-    print(f"[exec] prompt: {len(prompt)} chars")
+    print(f"[exec] prompt: {len(prompt)} chars  "
+          f"deps_section: {len(available_deps)} chars")
 
     if dry_run:
         print("--- PROMPT (dry-run) ---")
@@ -277,6 +380,28 @@ def execute_task(
             "error": f"task is in status={task['status']!r}, cannot execute",
         }
 
+    # Tier 1 #1 — retry budget. The original flow rejected on first
+    # failure; now we give the executor up to RETRY_LIMIT attempts to
+    # self-correct against the gating test/compile error.
+    RETRY_LIMIT = int(os.environ.get("LOOM_EXEC_MAX_RETRIES", "3"))
+    # Tier 2 — temperature ramp. Phase C found that T=0 retries
+    # deterministically converge on the same broken design. Ramping
+    # gives the model room to explore alternatives. Override via
+    # LOOM_EXEC_RETRY_TEMPS=0.0,0.4,0.7 (comma-separated, one per attempt).
+    RETRY_TEMPS = [float(x) for x in os.environ.get(
+        "LOOM_EXEC_RETRY_TEMPS", "0.0,0.4,0.7").split(",")]
+    # Tier 2 #6 — model escalation. When retries with the configured
+    # executor exhaust, optionally fall back to a code-specialized model.
+    # Phase C data: qwen3.5 ~60% on multi-file Dart, qwen2.5-coder:32b
+    # ~80% on the same. Escalation should stack with retry-then-temp
+    # to lift past 90%. Empty string disables escalation.
+    ESCALATE_MODEL = os.environ.get("LOOM_EXEC_ESCALATE_MODEL",
+                                     "qwen2.5-coder:32b").strip()
+    last_outcome = None      # for logging
+    last_passed = last_total = 0
+    last_tail = ""
+    last_code = ""
+
     # Scratch dir: copy the target repo so we can apply + grade without
     # polluting the working tree. On success we promote the modified file
     # back; on failure we throw the scratch away.
@@ -286,96 +411,216 @@ def execute_task(
         scratch.rmdir()
         shutil.copytree(target_dir, scratch, ignore=SCRATCH_IGNORE)
 
-        # Call the model.
-        print(f"[exec] calling {model}...")
-        try:
-            llm = call_ollama(model, prompt)
-        except Exception as e:
-            reason = f"ollama call failed: {e}"
+        for attempt in range(1, RETRY_LIMIT + 1):
+            # Build per-attempt prompt; only the first uses no retry context.
+            if attempt == 1:
+                attempt_prompt = prompt
+            else:
+                retry_ctx = build_retry_context(
+                    failure_outcome=last_outcome or "test_fail",
+                    prior_output=last_code,
+                    error_tail=last_tail,
+                    attempt_number=attempt,
+                )
+                attempt_prompt = services.task_build_prompt(
+                    store, task_id, target_dir=target_dir, runner=runner,
+                    available_deps=available_deps,
+                    retry_context=retry_ctx,
+                )
+                print(f"[exec] retry attempt {attempt}/{RETRY_LIMIT}  "
+                      f"prompt: {len(attempt_prompt)} chars")
+
+            # Pick temperature for this attempt (clamp to last entry if
+            # we somehow run more attempts than configured temps).
+            temp = RETRY_TEMPS[min(attempt - 1, len(RETRY_TEMPS) - 1)]
+            print(f"[exec] calling {model}  temp={temp}")
+            try:
+                llm = call_ollama(model, attempt_prompt, temperature=temp)
+            except Exception as e:
+                reason = f"ollama call failed: {e}"
+                services.task_reject(store, task_id, reason, escalate=True)
+                return {"task_id": task_id, "outcome": "llm_error", "reason": reason}
+
+            print(f"[exec] model: {llm['elapsed_s']:.1f}s  "
+                  f"in={llm['input_tokens']}  out={llm['output_tokens']}")
+
+            kind, detail = classify_response(llm["content"], fence=runner.fence)
+            if kind == "task_reject":
+                services.task_reject(store, task_id, f"TASK_REJECT: {detail}", escalate=False)
+                _log_run(store, {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "task_id": task_id, "model": model, "outcome": "task_reject",
+                    "reason": detail, "attempt": attempt,
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
+                })
+                return {"task_id": task_id, "outcome": "task_reject",
+                        "reason": detail, "attempts": attempt}
+
+            if kind == "need_context":
+                services.task_reject(store, task_id, f"NEED_CONTEXT: {detail}", escalate=True)
+                _log_run(store, {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "task_id": task_id, "model": model, "outcome": "need_context",
+                    "reason": detail, "attempt": attempt,
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
+                })
+                return {"task_id": task_id, "outcome": "need_context",
+                        "reason": detail, "attempts": attempt}
+
+            if kind == "no_code":
+                # Retry candidates: when we get no_code back, we have
+                # nothing to grade. Treat it like a test_fail so the
+                # retry loop can re-prompt with a no-code message.
+                last_outcome = "no_code"
+                last_tail = "Your previous reply did not contain a fenced code block."
+                last_code = llm["content"][:2000]
+                if attempt < RETRY_LIMIT:
+                    print(f"[exec] no_code on attempt {attempt}; retrying")
+                    continue
+                services.task_reject(store, task_id, "no code block in response", escalate=True)
+                _log_run(store, {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "task_id": task_id, "model": model, "outcome": "no_code",
+                    "attempt": attempt,
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
+                })
+                return {"task_id": task_id, "outcome": "no_code",
+                        "attempts": attempt}
+
+            # Apply code to scratch copy of the target.
+            scratch_target = scratch / Path(task["files_to_modify"][0])
+            code = extract_code(llm["content"], fence=runner.fence)
+            scratch_target.parent.mkdir(parents=True, exist_ok=True)
+            if runner.apply_mode == "replace":
+                scratch_target.write_text(code, encoding="utf-8")
+            else:
+                # Append-mode: on retries, start from the original target
+                # (not the cumulative previous attempt) so each retry is
+                # a clean re-emission.
+                base_path = target_dir / task["files_to_modify"][0]
+                existing = base_path.read_text(encoding="utf-8") if base_path.exists() else ""
+                scratch_target.write_text(existing + "\n\n" + code, encoding="utf-8")
+
+            # Grade in scratch.
+            passed, total, tail = run_grading(task["test_to_write"], cwd=scratch, runner=runner)
+            print(f"[exec] grading (attempt {attempt}): {passed}/{total}")
+
+            if total > 0 and passed == total:
+                # Promote scratch changes back to the real working tree.
+                real_target = target_dir / task["files_to_modify"][0]
+                real_target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(scratch_target, real_target)
+                services.task_complete(store, task_id)
+                _log_run(store, {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "task_id": task_id, "model": model, "outcome": "complete",
+                    "passed": passed, "total": total, "attempts": attempt,
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
+                })
+                return {
+                    "task_id": task_id, "outcome": "complete",
+                    "passed": passed, "total": total,
+                    "attempts": attempt,
+                    "modified_file": str(real_target),
+                }
+
+            # Test failure — record for next retry.
+            last_outcome = "test_fail"
+            last_passed, last_total, last_tail = passed, total, tail
+            last_code = code or ""
+            if attempt < RETRY_LIMIT:
+                print(f"[exec] test_fail on attempt {attempt}; retrying with error feedback")
+                continue
+
+            # Tier 2 #6 — escalation: configured executor exhausted its
+            # retry budget. Try ONE more attempt with the code-specialized
+            # fallback. Only happens at attempt == RETRY_LIMIT, and the
+            # fallback gets the full retry context.
+            if ESCALATE_MODEL and ESCALATE_MODEL != model:
+                print(f"[exec] escalating to {ESCALATE_MODEL} after {attempt} "
+                      f"attempts with {model}")
+                escalate_ctx = build_retry_context(
+                    failure_outcome="test_fail",
+                    prior_output=last_code,
+                    error_tail=last_tail,
+                    attempt_number=attempt + 1,
+                )
+                escalate_prompt = services.task_build_prompt(
+                    store, task_id, target_dir=target_dir, runner=runner,
+                    available_deps=available_deps,
+                    retry_context=escalate_ctx,
+                )
+                try:
+                    llm_e = call_ollama(ESCALATE_MODEL, escalate_prompt,
+                                         temperature=0.0)
+                except Exception as e:
+                    print(f"[exec] escalation call failed: {e}")
+                    llm_e = None
+
+                if llm_e is not None:
+                    print(f"[exec] {ESCALATE_MODEL}: {llm_e['elapsed_s']:.1f}s  "
+                          f"in={llm_e['input_tokens']}  out={llm_e['output_tokens']}")
+                    kind_e, _ = classify_response(llm_e["content"], fence=runner.fence)
+                    if kind_e not in ("task_reject", "need_context", "no_code"):
+                        code_e = extract_code(llm_e["content"], fence=runner.fence)
+                        if code_e:
+                            scratch_target = scratch / Path(task["files_to_modify"][0])
+                            if runner.apply_mode == "replace":
+                                scratch_target.write_text(code_e, encoding="utf-8")
+                            else:
+                                base_path = target_dir / task["files_to_modify"][0]
+                                existing = base_path.read_text(encoding="utf-8") if base_path.exists() else ""
+                                scratch_target.write_text(existing + "\n\n" + code_e, encoding="utf-8")
+                            passed_e, total_e, tail_e = run_grading(
+                                task["test_to_write"], cwd=scratch, runner=runner,
+                            )
+                            print(f"[exec] grading (escalated): {passed_e}/{total_e}")
+                            if total_e > 0 and passed_e == total_e:
+                                real_target = target_dir / task["files_to_modify"][0]
+                                real_target.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(scratch_target, real_target)
+                                services.task_complete(store, task_id)
+                                _log_run(store, {
+                                    "ts": datetime.now(timezone.utc).isoformat(),
+                                    "task_id": task_id, "model": ESCALATE_MODEL,
+                                    "outcome": "complete_via_escalation",
+                                    "passed": passed_e, "total": total_e,
+                                    "primary_model": model,
+                                    "primary_attempts": attempt,
+                                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                                    "input_tokens": llm_e["input_tokens"],
+                                    "output_tokens": llm_e["output_tokens"],
+                                })
+                                return {
+                                    "task_id": task_id,
+                                    "outcome": "complete_via_escalation",
+                                    "passed": passed_e, "total": total_e,
+                                    "attempts": attempt,
+                                    "escalated_to": ESCALATE_MODEL,
+                                    "modified_file": str(real_target),
+                                }
+                            # escalation also failed — record and fall through
+                            passed, total, tail = passed_e, total_e, tail_e
+
+            # Final failure after exhausting retries (and escalation if any).
+            reason = f"test fail after {attempt} attempts: {passed}/{total}\n{tail}"
             services.task_reject(store, task_id, reason, escalate=True)
-            return {"task_id": task_id, "outcome": "llm_error", "reason": reason}
-
-        print(f"[exec] model: {llm['elapsed_s']:.1f}s  "
-              f"in={llm['input_tokens']}  out={llm['output_tokens']}")
-
-        kind, detail = classify_response(llm["content"], fence=runner.fence)
-        if kind == "task_reject":
-            services.task_reject(store, task_id, f"TASK_REJECT: {detail}", escalate=False)
             _log_run(store, {
                 "ts": datetime.now(timezone.utc).isoformat(),
-                "task_id": task_id, "model": model, "outcome": "task_reject",
-                "reason": detail, "elapsed_s": round(time.perf_counter() - t0, 2),
-                "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
-            })
-            return {"task_id": task_id, "outcome": "task_reject", "reason": detail}
-
-        if kind == "need_context":
-            services.task_reject(store, task_id, f"NEED_CONTEXT: {detail}", escalate=True)
-            _log_run(store, {
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "task_id": task_id, "model": model, "outcome": "need_context",
-                "reason": detail, "elapsed_s": round(time.perf_counter() - t0, 2),
-                "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
-            })
-            return {"task_id": task_id, "outcome": "need_context", "reason": detail}
-
-        if kind == "no_code":
-            services.task_reject(store, task_id, "no code block in response", escalate=True)
-            _log_run(store, {
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "task_id": task_id, "model": model, "outcome": "no_code",
-                "elapsed_s": round(time.perf_counter() - t0, 2),
-                "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
-            })
-            return {"task_id": task_id, "outcome": "no_code"}
-
-        # Apply code to scratch copy of the target.
-        scratch_target = scratch / Path(task["files_to_modify"][0])
-        code = extract_code(llm["content"], fence=runner.fence)
-        scratch_target.parent.mkdir(parents=True, exist_ok=True)
-        if runner.apply_mode == "replace":
-            scratch_target.write_text(code, encoding="utf-8")
-        else:
-            existing = scratch_target.read_text(encoding="utf-8") if scratch_target.exists() else ""
-            scratch_target.write_text(existing + "\n\n" + code, encoding="utf-8")
-
-        # Grade in scratch.
-        passed, total, tail = run_grading(task["test_to_write"], cwd=scratch, runner=runner)
-        print(f"[exec] grading: {passed}/{total}")
-
-        if total > 0 and passed == total:
-            # Promote scratch changes back to the real working tree.
-            real_target = target_dir / task["files_to_modify"][0]
-            real_target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(scratch_target, real_target)
-            services.task_complete(store, task_id)
-            _log_run(store, {
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "task_id": task_id, "model": model, "outcome": "complete",
-                "passed": passed, "total": total,
+                "task_id": task_id, "model": model, "outcome": "test_fail",
+                "passed": passed, "total": total, "attempts": attempt,
                 "elapsed_s": round(time.perf_counter() - t0, 2),
                 "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
             })
             return {
-                "task_id": task_id, "outcome": "complete",
-                "passed": passed, "total": total,
-                "modified_file": str(real_target),
+                "task_id": task_id, "outcome": "test_fail",
+                "passed": passed, "total": total, "tail": tail,
+                "attempts": attempt,
             }
-
-        # Test failures -> escalate so human/Opus can look.
-        reason = f"test fail: {passed}/{total}\n{tail}"
-        services.task_reject(store, task_id, reason, escalate=True)
-        _log_run(store, {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "task_id": task_id, "model": model, "outcome": "test_fail",
-            "passed": passed, "total": total,
-            "elapsed_s": round(time.perf_counter() - t0, 2),
-            "input_tokens": llm["input_tokens"], "output_tokens": llm["output_tokens"],
-        })
-        return {
-            "task_id": task_id, "outcome": "test_fail",
-            "passed": passed, "total": total, "tail": tail,
-        }
 
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
