@@ -1,0 +1,14 @@
+{
+  "name": "dart-orders",
+  "language": "dart",
+  "files_to_modify": [
+    "lib/types.dart",
+    "lib/history.dart",
+    "lib/service.dart",
+    "lib/orders.dart"
+  ],
+  "test_command": "dart test test/orders_test.dart",
+  "test_count": 21,
+  "expected_loc_range": [200, 350],
+  "description": "Multi-file Dart port of python-state-machine. lib/orders.dart is a barrel that re-exports types.dart, history.dart, and service.dart. Tests import only the barrel."
+}

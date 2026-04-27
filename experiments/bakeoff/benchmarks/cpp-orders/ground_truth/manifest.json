@@ -1,0 +1,9 @@
+{
+  "name": "cpp-orders",
+  "language": "cpp",
+  "files_to_modify": ["include/orders.hpp"],
+  "test_command": "g++ -std=c++20 -I include test/orders_test.cpp -o test_runner && ./test_runner",
+  "test_count": 21,
+  "expected_loc_range": [180, 320],
+  "description": "Single-header C++ port of python-state-machine. orders.hpp contains everything: enum, error hierarchy, Item, Order, OrderHistory, OrderService. Hidden tests use a tiny inline test framework (no doctest/Catch2 dependency)."
+}

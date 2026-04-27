@@ -47,3 +47,7 @@ paper/*.blg
 paper/*.out
 paper/*.log
 paper/*.toc
+
+# Dart tool cache (per-benchmark workspaces)
+.dart_tool/
+pubspec.lock
