@@ -374,9 +374,20 @@ def call_opus(prompt: str, model: str = "opus") -> dict:
 
 
 def extract_spec(opus_response: str) -> str:
-    m = re.search(r"```(?:text|markdown)?\s*\n(.*?)\n```",
-                  opus_response, re.DOTALL)
-    return m.group(1).strip() if m else opus_response.strip()
+    """Strip the outer ```text``` / ```markdown``` wrapper if present.
+
+    The spec contains NESTED ```dart-contract``` blocks per file, so a
+    plain non-greedy regex would terminate at the first inner closing
+    fence. We anchor to the start of the response and consume up to
+    the LAST closing fence, preserving nested fences inside.
+    """
+    text = opus_response.strip()
+    m = re.match(
+        r"^```(?:text|markdown)\s*\n(.*)\n```\s*$", text, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    # No outer wrapper — return the response unchanged.
+    return text
 
 
 def extract_dart_contracts(spec_text: str) -> dict[str, str]:
@@ -514,18 +525,33 @@ def run_one(run_id: str = "1") -> dict:
         f"---README---\n{readme}\n---END README---"
     )
 
-    # Subprocess `claude -p` for the planner — subscription-billed.
-    # No persistent session; if loom_exec hits an architect-class
-    # failure it logs a structured event but does not call Opus
-    # automatically (LOOM_EXEC_AMEND_VIA_OPUS=0 by default).
-    opus_t0 = time.time()
-    opus_resp = call_opus(planner_prompt)
-    opus_elapsed = time.time() - opus_t0
+    # Planner: either fresh Opus call (subscription-billed) or load a
+    # cached canonical response from disk. Setting PHC_INV_CANONICAL_SPEC
+    # to a path skips the Opus call entirely — used when running a
+    # repeated A/B experiment where each trial should see the same
+    # spec to isolate the contract-binding effect from Opus variance.
+    cached_path = os.environ.get("PHC_INV_CANONICAL_SPEC", "").strip()
+    if cached_path and Path(cached_path).exists():
+        opus_t0 = time.time()
+        raw_response = Path(cached_path).read_text(encoding="utf-8")
+        opus_elapsed = time.time() - opus_t0
+        opus_resp = {
+            "content": raw_response,
+            "duration_ms": int(opus_elapsed * 1000),
+            "cost_usd": 0.0,
+        }
+        print(f"[opus] cached spec from {cached_path}  "
+              f"raw_chars={len(raw_response)}")
+    else:
+        opus_t0 = time.time()
+        opus_resp = call_opus(planner_prompt)
+        opus_elapsed = time.time() - opus_t0
+        print(f"[opus] {opus_elapsed:.1f}s  cost=${opus_resp['cost_usd']:.4f}")
+
     spec_text = extract_spec(opus_resp["content"])
     sections = split_spec_by_file(spec_text)
     contracts = extract_dart_contracts(spec_text)
-    print(f"[opus] {opus_elapsed:.1f}s  cost=${opus_resp['cost_usd']:.4f}  "
-          f"spec_chars={len(spec_text)}  sections={len(sections)}  "
+    print(f"[opus] spec_chars={len(spec_text)}  sections={len(sections)}  "
           f"contracts={len(contracts)}/{len(TARGET_FILES)}")
 
     # Step 2: Loom seeding — full-spec context + per-file contracts.

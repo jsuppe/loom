@@ -55,8 +55,15 @@ TARGET_FILES = [
     "shop/services/inventory_service.py",
     "shop/services/order_service.py",
 ]
+# During the chain, the package barrel is intentionally EMPTY because
+# Python's `from .x import y` cascade-loads every submodule — if the
+# chain has only built `errors.py`, an aggregating barrel that imports
+# from `persistence.py` (still empty) breaks every gating test that
+# touches `shop.<anything>`. We swap in the populated barrel only at
+# grading time, after all 8 tasks are done.
 BARREL_PATH = "shop/__init__.py"
-BARREL_CONTENT = '''"""shop — multi-service domain (customers + products + inventory + orders).
+BARREL_CONTENT_CHAIN = '"""shop — populated at grading time."""\n'
+BARREL_CONTENT_FULL = '''"""shop — multi-service domain (customers + products + inventory + orders).
 
 Pre-written by the Phase C python-inventory driver; not a qwen task.
 """
@@ -431,6 +438,12 @@ def grade(workspace: Path) -> dict:
     shutil.copytree(workspace, grade_dir, dirs_exist_ok=True)
     (grade_dir / "tests").mkdir(exist_ok=True)
     shutil.copy(HIDDEN_TEST, grade_dir / "tests" / "test_shop.py")
+    # Swap in the populated barrel for grading. During the chain we
+    # used an empty __init__.py to avoid Python's cascade-import
+    # problem; now that all files exist, we want the full re-exports
+    # so the hidden test can do `from shop import (Customer, Order, ...)`.
+    (grade_dir / BARREL_PATH).write_text(
+        BARREL_CONTENT_FULL, encoding="utf-8")
     proc = subprocess.run(
         ["python3", "-m", "pytest", "-q", "tests/test_shop.py"],
         cwd=grade_dir, capture_output=True, text=True, timeout=120,
@@ -460,7 +473,7 @@ def setup_workspace() -> Path:
     )
     for tf in TARGET_FILES:
         (ws / tf).write_text("", encoding="utf-8")
-    (ws / BARREL_PATH).write_text(BARREL_CONTENT, encoding="utf-8")
+    (ws / BARREL_PATH).write_text(BARREL_CONTENT_CHAIN, encoding="utf-8")
     for sub_init, content in SUBPKG_INITS.items():
         (ws / sub_init).write_text(content, encoding="utf-8")
     for tf, gate_path in GATING_TEST_TARGETS.items():
