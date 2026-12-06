@@ -44,3 +44,6 @@ experiments/bakeoff/benchmarks/**/pubspec.lock
 
 # LaTeX build artifacts (no .tex source committed)
 paper/
+
+# local claude-resume helper, not part of the project
+session.ps1
